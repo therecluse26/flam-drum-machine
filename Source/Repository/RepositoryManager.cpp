@@ -16,13 +16,23 @@ namespace {
 constexpr int kDownloadChunkBytes = 65536;
 /** Minimum percentage-point change before a progress notification is posted. */
 constexpr float kProgressThreshold = 0.01f;
+/** Download cap when the index states no size: JUCE's ZipFile has no ZIP64
+    support, so no larger archive can be installed (scripts/package_kit.py
+    enforces the same ceiling). */
+constexpr int64_t kMaxArchiveBytes = 0xFFFFFFFE;
+/** Most an archive may unpack to: 8x the largest archive, far above what
+    deflated WAV reaches; a zip bomb states (or inflates to) much more. */
+constexpr int64_t kMaxUnpackedBytes = int64_t (32) << 30;
+/** Largest cover image fetched; real covers are well under 1 MB. */
+constexpr int64_t kMaxCoverBytes = 8 << 20;
 
 /**
  * Append the body of `url` to `out`. Checks the HTTP status (any 2xx; local
- * file:// URLs have none) and, when `expectSize` > 0, the byte count.
+ * file:// URLs have none) and, when `expectSize` > 0, the byte count. Stops
+ * before writing past `expectSize` or past `limit` bytes in all (`done`).
  */
 juce::Result fetchInto (const juce::String& url, juce::OutputStream& out, int64_t expectSize,
-                        int64_t& done, int64_t total,
+                        int64_t& done, int64_t total, int64_t limit,
                         const RepositoryManager::ProgressFn& progress,
                         const std::atomic<bool>& cancel)
 {
@@ -50,6 +60,11 @@ juce::Result fetchInto (const juce::String& url, juce::OutputStream& out, int64_
         const auto n = stream->read (chunk.getData(), kDownloadChunkBytes);
         if (n <= 0)
             break;
+        const bool overPart = expectSize > 0 && got + n > expectSize;
+        if (overPart || done + n > limit)
+            return juce::Result::fail ("Download is larger than its limit of "
+                                       + juce::String (overPart ? expectSize : limit)
+                                       + " bytes (the size the index states, else 4 GiB); refusing " + url);
         if (! out.write (chunk.getData(), (size_t) n))
             return juce::Result::fail ("Cannot write the download to disk (disk full?)");
         got  += n;
@@ -93,6 +108,161 @@ struct ScopedCleanup
         staging.deleteRecursively();
     }
 };
+
+/** Tags of the installs running in this process, across every RepositoryManager
+    (one per open editor): sweepWorkDir() never touches their work files. */
+struct LiveInstalls
+{
+    std::mutex lock;
+    std::set<juce::String> tags;
+
+    static LiveInstalls& get() { static LiveInstalls l; return l; }
+};
+
+struct ScopedLiveTag
+{
+    const juce::String tag;
+    explicit ScopedLiveTag (const juce::String& t) : tag (t)
+    {
+        const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+        LiveInstalls::get().tags.insert (tag);
+    }
+    ~ScopedLiveTag()
+    {
+        const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+        LiveInstalls::get().tags.erase (tag);
+    }
+};
+
+/**
+ * Tidy the work folder after a crash or a failed swap. Its entries are
+ * <dir>-<tag>.zip (download), .new (staging) and .old (the install being
+ * replaced). An .old whose <dir> is missing is put back (its replacement never
+ * landed); one whose <dir> exists is deleted. A .zip or .new is deleted once
+ * untouched for an hour: a running install writes its files continuously, so
+ * an older one belongs to no install, while a younger one may be another
+ * process's (other hosts and the standalone app share the kits root). Entries
+ * of installs running in this process are never touched; unknown names neither.
+ */
+void sweepWorkDir (const juce::File& work, const juce::File& kitsRoot)
+{
+    const auto staleBefore = juce::Time::getCurrentTime() - juce::RelativeTime::hours (1.0);
+    for (const auto& f : work.findChildFiles (juce::File::findFilesAndDirectories, false))
+    {
+        const auto ext  = f.getFileExtension();
+        const auto stem = f.getFileNameWithoutExtension();
+        const auto tag  = stem.getLastCharacters (32);
+        if ((ext != ".zip" && ext != ".new" && ext != ".old") || stem.length() < 34 || stem[0] == '.'
+            || stem[stem.length() - 33] != '-' || ! tag.containsOnly ("0123456789abcdef"))
+            continue;
+        {
+            const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+            if (LiveInstalls::get().tags.count (tag) > 0)
+                continue;
+        }
+        const auto finalDir = kitsRoot.getChildFile (stem.dropLastCharacters (33));
+        if (ext == ".old")
+        {
+            if (! finalDir.exists())
+                f.moveFileTo (finalDir);
+            else
+                f.deleteRecursively();
+        }
+        else if (f.getLastModificationTime() < staleBefore)
+        {
+            f.deleteRecursively();
+        }
+    }
+}
+
+const char* const kCancelledVerifying  = "Cancelled while verifying the download";
+const char* const kCancelledExtracting = "Cancelled while extracting the kit";
+
+/** Passes reads through until `cancel` is set, then reports the end of the stream,
+    so a long consumer (SHA-256 over a multi-GB archive) stops at its next read. */
+class CancellableInputStream final : public juce::InputStream
+{
+public:
+    CancellableInputStream (juce::InputStream& source, const std::atomic<bool>& cancel)
+        : source_ (source), cancel_ (cancel) {}
+
+    juce::int64 getTotalLength() override       { return source_.getTotalLength(); }
+    bool isExhausted() override                 { return cancel_.load() || source_.isExhausted(); }
+    int read (void* dest, int n) override       { return cancel_.load() ? 0 : source_.read (dest, n); }
+    juce::int64 getPosition() override          { return source_.getPosition(); }
+    bool setPosition (juce::int64 pos) override { return source_.setPosition (pos); }
+
+private:
+    juce::InputStream& source_;
+    const std::atomic<bool>& cancel_;
+};
+
+/** Hex SHA-256 of `length` bytes of `file` from `offset` (-1 = to the end), or an
+    empty string if the file cannot be read or `cancel` was set part-way. */
+juce::String sha256Of (const juce::File& file, int64_t offset, int64_t length, const std::atomic<bool>& cancel)
+{
+    juce::FileInputStream fis (file);
+    if (! fis.openedOk() || ! fis.setPosition (offset))
+        return {};
+    juce::BufferedInputStream buffered (fis, 1 << 20);   // juce::SHA256 reads 64 bytes at a time
+    CancellableInputStream in (buffered, cancel);
+    const auto hex = juce::SHA256 (in, length).toHexString();
+    return cancel.load() ? juce::String() : hex;
+}
+
+/** Extract an archive that passed checkArchiveEntries() into `dir`, one entry at a
+    time, polling `cancel` between chunks (a single sample can be hundreds of MB). */
+juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const std::atomic<bool>& cancel)
+{
+    juce::HeapBlock<char> chunk (kDownloadChunkBytes);
+    for (int i = 0; i < zip.getNumEntries(); ++i)
+    {
+        const auto* e = zip.getEntry (i);
+        const auto name = e->filename.replaceCharacter ('\\', '/');
+        if (name.isEmpty())
+            continue;
+        const auto target = dir.getChildFile (name);
+        if (! target.isAChildOf (dir))
+            return juce::Result::fail ("Archive entry " + name + " is outside the install directory");
+        if (name.endsWithChar ('/'))
+        {
+            if (! target.createDirectory())
+                return juce::Result::fail ("Cannot create " + target.getFullPathName());
+            continue;
+        }
+
+        std::unique_ptr<juce::InputStream> in (zip.createStreamForEntry (i));
+        if (in == nullptr)
+            return juce::Result::fail ("Cannot read archive entry " + name);
+        if (! target.getParentDirectory().createDirectory() || (target.exists() && ! target.deleteFile()))
+            return juce::Result::fail ("Cannot write " + target.getFullPathName());
+        juce::FileOutputStream out (target);
+        if (! out.openedOk())
+            return juce::Result::fail ("Cannot write " + target.getFullPathName());
+        int64_t written = 0;
+        for (;;)
+        {
+            if (cancel.load())
+                return juce::Result::fail (kCancelledExtracting);
+            const auto n = in->read (chunk.getData(), kDownloadChunkBytes);
+            if (n <= 0)
+                break;
+            // The unpacked-size check trusts the stated sizes, so hold each entry to its own.
+            written += n;
+            if (written > e->uncompressedSize)
+                return juce::Result::fail ("Archive entry " + name + " unpacks to more than its header states; "
+                                           "refusing to install");
+            if (! out.write (chunk.getData(), (size_t) n))
+                return juce::Result::fail ("Cannot write " + target.getFullPathName() + " (disk full?)");
+        }
+        out.flush();
+        if (out.getStatus().failed())
+            return juce::Result::fail ("Cannot write " + target.getFullPathName() + ": " + out.getStatus().getErrorMessage());
+        if (written != e->uncompressedSize)
+            return juce::Result::fail ("Archive entry " + name + " is truncated or corrupt");
+    }
+    return juce::Result::ok();
+}
 
 } // namespace
 
@@ -218,7 +388,18 @@ void RepositoryManager::refreshAllIndices()
             for (const auto& w : parsed.warnings)
                 DBG ("RepositoryManager: " << url << ": " << w);
             for (auto& k : parsed.kits)
+            {
+                // Ids are not namespaced per repository (they name install and cover
+                // paths), so the first repository to list one keeps it; the official
+                // repository is always first.
+                if (kitindex::hasKitId (merged, k.id))
+                {
+                    DBG ("RepositoryManager: " << url << ": kit id '" << k.id
+                                               << "' is already listed by another repository; skipped");
+                    continue;
+                }
                 merged.push_back (std::move (k));
+            }
         }
 
         if (shuttingDown_.load()) return;
@@ -294,18 +475,19 @@ void RepositoryManager::downloadKit (const juce::String& kitId, double preferred
         return;
     }
     const auto variant = entry.variants[(size_t) index];
-    const auto dirName = kitindex::installDirName (entry.id, variant);
+    // Keyed ignoring case: on macOS and Windows "Kit@44100" and "kit@44100" are one directory.
+    const auto flightKey = kitindex::installDirName (entry.id, variant).toLowerCase();
 
     {
         const std::lock_guard<std::mutex> lock (inFlightLock_);
-        if (! inFlight_.insert (dirName).second)
+        if (! inFlight_.insert (flightKey).second)
         {
             notifyFailed (kitId, "This kit variant is already downloading");
             return;
         }
     }
 
-    threadPool_.addJob ([this, entry, variant, dirName]()
+    threadPool_.addJob ([this, entry, variant, flightKey]()
     {
         const auto id = entry.id;
         float lastNotified = -1.0f;
@@ -326,7 +508,7 @@ void RepositoryManager::downloadKit (const juce::String& kitId, double preferred
 
         {
             const std::lock_guard<std::mutex> lock (inFlightLock_);
-            inFlight_.erase (dirName);
+            inFlight_.erase (flightKey);
         }
 
         if (shuttingDown_.load())
@@ -379,8 +561,10 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         return juce::Result::fail ("Cannot create " + work.getFullPathName());
 
     const auto tag = juce::Uuid().toString();
+    const ScopedLiveTag live (tag);   // outlives `cleanup`, so the tag is live until its files are gone
+    sweepWorkDir (work, kitsRoot_);
     ScopedCleanup cleanup { work.getChildFile (dirName + "-" + tag + ".zip"),
-                            work.getChildFile (dirName + "-" + tag) };
+                            work.getChildFile (dirName + "-" + tag + ".new") };
     const auto& archive = cleanup.archive;
     const auto& staging = cleanup.staging;
 
@@ -398,6 +582,10 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         for (const auto& p : parts)
             total = (p.sizeBytes > 0 && total >= 0) ? total + p.sizeBytes : -1;
     }
+    // Byte cap, so a hostile index cannot fill the disk before the checksum is checked.
+    const int64_t limit = total > 0 ? total : kMaxArchiveBytes;
+    if (limit > kMaxArchiveBytes)
+        return juce::Result::fail ("The archive is over 4 GiB, which FlamKit cannot unpack (no ZIP64 support)");
 
     {
         juce::FileOutputStream out (archive);
@@ -406,7 +594,7 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         int64_t done = 0;
         for (const auto& p : parts)
         {
-            auto r = fetchInto (p.url, out, p.sizeBytes, done, total, progress, cancel);
+            auto r = fetchInto (p.url, out, p.sizeBytes, done, total, limit, progress, cancel);
             if (r.failed())
                 return r;
         }
@@ -414,33 +602,33 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         if (out.getStatus().failed())
             return juce::Result::fail ("Cannot write the download to disk: " + out.getStatus().getErrorMessage());
     }
-    if (cancel.load())
-        return juce::Result::fail ("Download cancelled");
 
     if (variant.sizeBytes > 0 && archive.getSize() != variant.sizeBytes)
         return juce::Result::fail ("Download size mismatch: expected " + juce::String (variant.sizeBytes)
                                    + " bytes, got " + juce::String (archive.getSize()));
 
-    // ---- SHA-256 verification (mandatory) ----
-    if (juce::SHA256 (archive).toHexString() != variant.checksumSha256)
+    // ---- SHA-256 verification (mandatory; polls cancel, as hashing GBs takes a while) ----
+    if (sha256Of (archive, 0, -1, cancel) != variant.checksumSha256)
     {
+        if (cancel.load())
+            return juce::Result::fail (kCancelledVerifying);
         juce::String which;
         if (parts.size() > 1)
         {
             // Name the corrupt part(s) when the index lists per-part checksums.
-            juce::FileInputStream fis (archive);
             int64_t offset = 0;
-            for (size_t i = 0; i < parts.size() && fis.openedOk(); ++i)
+            for (size_t i = 0; i < parts.size(); ++i)
             {
                 const auto& p = parts[i];
                 if (p.sizeBytes <= 0)
                     break;
-                fis.setPosition (offset);
                 if (isSha256Hex (p.checksumSha256)
-                    && juce::SHA256 (fis, p.sizeBytes).toHexString() != p.checksumSha256)
+                    && sha256Of (archive, offset, p.sizeBytes, cancel) != p.checksumSha256)
                     which << " (part " << juce::String ((int) i + 1) << " of " << juce::String ((int) parts.size()) << ")";
                 offset += p.sizeBytes;
             }
+            if (cancel.load())
+                return juce::Result::fail (kCancelledVerifying);
         }
         return juce::Result::fail ("SHA-256 mismatch: the download may be corrupt" + which);
     }
@@ -451,11 +639,25 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         auto r = checkArchiveEntries (zip);
         if (r.failed())
             return r;
+        // Zip-bomb guard on the stated sizes; extractArchive() holds each entry to its own.
+        int64_t unpacked = 0;
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+            unpacked += zip.getEntry (i)->uncompressedSize;
+        if (unpacked > kMaxUnpackedBytes)
+            return juce::Result::fail ("The archive would unpack to " + juce::File::descriptionOfSizeInBytes (unpacked)
+                                       + ", over the " + juce::File::descriptionOfSizeInBytes (kMaxUnpackedBytes)
+                                       + " limit; refusing to install");
+        const auto freeBytes = work.getBytesFreeOnVolume();   // 0 = unknown
+        if (freeBytes > 0 && unpacked > freeBytes)
+            return juce::Result::fail ("Not enough disk space: the kit unpacks to "
+                                       + juce::File::descriptionOfSizeInBytes (unpacked) + " and "
+                                       + juce::File::descriptionOfSizeInBytes (freeBytes) + " is free");
         if (! staging.createDirectory())
             return juce::Result::fail ("Cannot create " + staging.getFullPathName());
-        r = zip.uncompressTo (staging, true);
+        r = extractArchive (zip, staging, cancel);
         if (r.failed())
-            return juce::Result::fail ("ZIP extraction failed: " + r.getErrorMessage());
+            return r.getErrorMessage() == kCancelledExtracting
+                       ? r : juce::Result::fail ("ZIP extraction failed: " + r.getErrorMessage());
     }
     archive.deleteFile();
 
@@ -478,15 +680,23 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
     iv.repoName         = entry.repoName;
     if (! staging.getChildFile (kInstallManifestName).replaceWithText (juce::JSON::toString (toVar (iv))))
         return juce::Result::fail ("Cannot write " + juce::String (kInstallManifestName));
+    if (cancel.load())   // last point at which a cancel leaves the disk as it was
+        return juce::Result::fail (kCancelledExtracting);
 
     const auto finalDir = kitsRoot_.getChildFile (dirName);
-    const auto previous = work.getChildFile (dirName + "-previous-" + tag);
+    const auto previous = work.getChildFile (dirName + "-" + tag + ".old");
     if (finalDir.exists() && ! finalDir.moveFileTo (previous))
         return juce::Result::fail ("Cannot replace the existing install at " + finalDir.getFullPathName());
     if (! staging.moveFileTo (finalDir))
     {
+        // Put the previous install back, retrying for a while in case a virus
+        // scanner or indexer holds it; failing that, the next sweep restores it.
+        for (int attempt = 0; previous.exists() && ! previous.moveFileTo (finalDir) && attempt < 10; ++attempt)
+            juce::Thread::sleep (100);
         if (previous.exists())
-            previous.moveFileTo (finalDir);
+            return juce::Result::fail ("Cannot move the kit into " + finalDir.getFullPathName()
+                                       + ", nor put the previous install back; it is kept at "
+                                       + previous.getFullPathName() + " and restored by the next download");
         return juce::Result::fail ("Cannot move the kit into " + finalDir.getFullPathName());
     }
     previous.deleteRecursively();
@@ -517,7 +727,9 @@ void RepositoryManager::getCoverImage (const KitIndexEntry& entry)
     {
         if (shuttingDown_.load()) return;
 
-        auto cacheFile = coverCacheFile (kitId);
+        // Keyed by the image URL as well as the id: ids are not namespaced per
+        // repository, and a kit that changes its cover gets the new one.
+        auto cacheFile = coverCacheFile (kitId + "-" + juce::SHA256 (imgUrl.toUTF8()).toHexString().substring (0, 16));
 
         // Serve from disk cache if already downloaded.
         if (cacheFile.existsAsFile())
@@ -540,11 +752,18 @@ void RepositoryManager::getCoverImage (const KitIndexEntry& entry)
         auto stream = juceUrl.createInputStream (opts);
         if (!stream) return;
 
-        auto img = juce::ImageFileFormat::loadFrom (*stream);
+        // Read at most kMaxCoverBytes (+1 to detect more) before decoding: the URL
+        // comes from a repository index, which may be hostile.
+        juce::MemoryOutputStream data;
+        if (data.writeFromInputStream (*stream, kMaxCoverBytes + 1) > kMaxCoverBytes || shuttingDown_.load())
+            return;
+        auto img = juce::ImageFileFormat::loadFrom (data.getData(), data.getDataSize());
         if (!img.isValid() || shuttingDown_.load()) return;
 
-        // Write PNG to the covers cache directory.
-        cacheFile.getParentDirectory().createDirectory();
+        // Write PNG to the covers cache directory. A second attempt covers a
+        // concurrent cover job creating the same folders first (mkdir EEXIST).
+        if (cacheFile.getParentDirectory().createDirectory().failed())
+            cacheFile.getParentDirectory().createDirectory();
         juce::FileOutputStream fos (cacheFile);
         if (fos.openedOk())
         {
@@ -609,12 +828,12 @@ juce::File RepositoryManager::defaultKitsRoot()
                .getChildFile ("FlamKit/kits");
 }
 
-juce::File RepositoryManager::coverCacheFile (const juce::String& kitId) const
+juce::File RepositoryManager::coverCacheFile (const juce::String& key) const
 {
-    // <...>/FlamKit/kits -> <...>/FlamKit/cache/covers
+    // <...>/FlamKit/kits -> <...>/FlamKit/cache/covers/<key>.png (key: "<id>-<url hash>")
     return kitsRoot_.getSiblingFile ("cache")
                .getChildFile ("covers")
-               .getChildFile (kitId + ".png");
+               .getChildFile (key + ".png");
 }
 
 void RepositoryManager::markInstalled (std::vector<KitIndexEntry>& kits) const

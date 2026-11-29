@@ -10,6 +10,9 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 
+#include <chrono>
+#include <thread>
+
 using namespace flam;
 
 namespace {
@@ -109,7 +112,62 @@ juce::File makeKitZip (const juce::File& assets, const juce::String& name, const
     return zip;
 }
 
-juce::String sha256Of (const juce::File& f) { return juce::SHA256 (f).toHexString(); }
+/** A kit zip of `entries` stored samples (4 MB each by default: big enough that
+    verifying and extracting take a measurable time). */
+juce::File makeBigKitZip (const juce::File& assets, int entries, size_t bytesEach = 4 << 20)
+{
+    assets.createDirectory();
+    auto yaml = assets.getChildFile ("big-flamkit.yaml");
+    yaml.replaceWithText ("name: \"Big Kit\"\npieces: []\n");
+    auto wav = assets.getChildFile ("big.wav");
+    juce::MemoryBlock noise (bytesEach);
+    juce::Random (7).fillBitsRandomly (noise.getData(), noise.getSize());
+    wav.replaceWithData (noise.getData(), noise.getSize());
+
+    juce::ZipFile::Builder builder;
+    builder.addFile (yaml, 6, "Big/flamkit.yaml");
+    for (int i = 0; i < entries; ++i)
+        builder.addFile (wav, 0, "Big/samples/s" + juce::String (i) + ".wav");
+    auto zip = assets.getChildFile ("Big.zip");
+    {
+        juce::FileOutputStream out (zip);
+        REQUIRE (out.openedOk());
+        REQUIRE (builder.writeToStream (out, nullptr));
+    }
+    wav.deleteFile();
+    return zip;
+}
+
+/** Rewrite the uncompressed size that the central directory of `zip` states for
+    the entries whose names contain `nameFragment`, as a crafted archive would. */
+void patchStatedSize (const juce::File& zip, const juce::String& nameFragment, uint32_t size)
+{
+    juce::MemoryBlock data;
+    REQUIRE (zip.loadFileAsData (data));
+    auto* b = static_cast<uint8_t*> (data.getData());
+    int patched = 0;
+    for (size_t i = 0; i + 46 <= data.getSize(); ++i)
+    {
+        if (b[i] != 'P' || b[i + 1] != 'K' || b[i + 2] != 1 || b[i + 3] != 2)   // central directory header
+            continue;
+        const auto nameLen = (int) (b[i + 28] | (b[i + 29] << 8));
+        if (! juce::String::fromUTF8 (reinterpret_cast<const char*> (b + i + 46), nameLen).contains (nameFragment))
+            continue;
+        for (int k = 0; k < 4; ++k)
+            b[i + 24 + (size_t) k] = (uint8_t) (size >> (8 * k));
+        ++patched;
+    }
+    REQUIRE (patched > 0);
+    REQUIRE (zip.replaceWithData (data.getData(), data.getSize()));
+}
+
+juce::String sha256Of (const juce::File& f)
+{
+    juce::FileInputStream in (f);
+    REQUIRE (in.openedOk());
+    juce::BufferedInputStream buffered (in, 1 << 20);   // juce::SHA256 (File) reads 64 bytes per call
+    return juce::SHA256 (buffered, -1).toHexString();
+}
 
 juce::String fileUrl (const juce::File& f) { return juce::URL (f).toString (false); }
 
@@ -149,6 +207,51 @@ juce::Result install (RepositoryManager& mgr, const KitIndexEntry& entry, const 
 {
     std::atomic<bool> cancel { false };
     return mgr.installVariant (entry, v, nullptr, cancel, yamlOut);
+}
+
+/** Records listener callbacks; pump() runs the message loop that delivers them. */
+struct RecordingListener : RepositoryManager::Listener
+{
+    juce::StringArray completed, failed;
+    std::vector<std::pair<juce::String, juce::Image>> covers;
+    std::function<bool()> done;
+
+    void repositoryRefreshed() override {}
+    void repositoryFetchFailed (const juce::String&, const juce::String&) override {}
+    void kitDownloadProgress (const juce::String&, float) override {}
+    void kitDownloadComplete (const juce::String& id, const juce::File&) override { completed.add (id); check(); }
+    void kitDownloadFailed (const juce::String& id, const juce::String& e) override { failed.add (id + ": " + e); check(); }
+    void coverImageReady (const juce::String& id, const juce::Image& img) override { covers.emplace_back (id, img); check(); }
+
+    void check()
+    {
+        if (done && done())
+            juce::MessageManager::getInstance()->stopDispatchLoop();
+    }
+
+    /** Dispatch messages until `until` holds (never, if empty) or `timeoutMs` passes.
+        Once per ScopedMessageManager: a stopped loop cannot be run again. */
+    void pump (std::function<bool()> until, int timeoutMs)
+    {
+        done = std::move (until);
+        juce::Timer::callAfterDelay (timeoutMs, [] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
+        juce::MessageManager::getInstance()->runDispatchLoop();
+        done = nullptr;
+    }
+};
+
+/** Write an 8x8 PNG of one colour, zero-padded to `padTo` bytes (decoders ignore the tail). */
+juce::File writePng (const juce::File& f, juce::Colour colour, size_t padTo = 0)
+{
+    juce::Image img (juce::Image::RGB, 8, 8, false);
+    img.clear (img.getBounds(), colour);
+    juce::MemoryOutputStream mo;
+    REQUIRE (juce::PNGImageFormat().writeImageToStream (img, mo));
+    if (mo.getDataSize() < padTo)
+        mo.writeRepeatedByte (0, padTo - mo.getDataSize());
+    f.getParentDirectory().createDirectory();
+    REQUIRE (f.replaceWithData (mo.getData(), mo.getDataSize()));
+    return f;
 }
 
 } // namespace
@@ -247,6 +350,23 @@ TEST_CASE ("index parsing rejects unsafe ids and malformed variants", "[reposito
     CHECK_FALSE (kitindex::isSafePathComponent (""));
 }
 
+TEST_CASE ("index parsing keeps the first of two ids that differ only in case", "[repository]")
+{
+    auto res = kitindex::parseIndex (R"({ "kits": [
+        { "id": "Kit", "name": "First",  "downloadUrl": "https://example.invalid/a.zip" },
+        { "id": "kit", "name": "Second", "downloadUrl": "https://example.invalid/b.zip" },
+        { "id": "other", "downloadUrl": "https://example.invalid/c.zip" } ] })", "r");
+    REQUIRE (res.kits.size() == 2);
+    CHECK (res.kits[0].name == "First");
+    CHECK (res.kits[1].id == "other");
+    REQUIRE (res.warnings.size() == 1);
+    CHECK (res.warnings[0].contains ("listed twice"));
+
+    // The same rule merges several repositories' indices (first repository wins).
+    CHECK (kitindex::hasKitId (res.kits, "KIT"));
+    CHECK_FALSE (kitindex::hasKitId (res.kits, "kit2"));
+}
+
 TEST_CASE ("index v2 with no usable variants falls back to the legacy archive", "[repository]")
 {
     auto res = kitindex::parseIndex (R"({ "formatVersion": 2, "kits": [
@@ -340,6 +460,7 @@ TEST_CASE ("two rates of one kit install side by side and can be related", "[rep
     CHECK (yaml48 == tmp.kits().getChildFile ("testkit@48000-full/Kit-48k/flamkit.yaml"));
     CHECK (yaml44.loadFileAsString().contains ("sampleRate: 44100"));
     CHECK (yaml48.loadFileAsString().contains ("sampleRate: 48000"));
+    CHECK (yaml48.getSiblingFile ("samples/a.wav").hasIdenticalContentTo (tmp.assets().getChildFile ("Kit-1.0-48k-src/a.wav")));
     CHECK_FALSE (tmp.kits().getChildFile (".partial").findChildFiles (juce::File::findFilesAndDirectories, false).size() > 0);
 
     auto installed = mgr.getInstalledVariants ("testkit");
@@ -398,6 +519,51 @@ TEST_CASE ("installs refuse unverifiable, corrupt, truncated or unsafe archives"
         auto r = install (mgr, entry, v, yaml);
         CHECK (r.failed());
     }
+    SECTION ("more bytes than the index states")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.sizeBytes = zip.getSize() - 100;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("larger than its limit of " + juce::String (v.sizeBytes)));
+    }
+    SECTION ("a part with more bytes than it states, no archive size")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.downloadUrl = {};
+        for (const auto& p : splitFile (zip, 2))
+            v.parts.push_back ({ fileUrl (p), p.getSize(), {} });
+        v.parts[0].sizeBytes -= 1;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("larger than its limit of " + juce::String (v.parts[0].sizeBytes)));
+    }
+    SECTION ("a stated size over the 4 GiB a zip can hold")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.sizeBytes = int64_t (5) << 30;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("over 4 GiB"));
+    }
+    SECTION ("zip bomb: stated unpacked total over the limit")
+    {
+        auto bomb = makeBigKitZip (tmp.assets(), 9, 16);
+        patchStatedSize (bomb, ".wav", 0xFFFFFFF0u);             // 9 x ~4 GiB = ~36 GiB
+        v.downloadUrl = fileUrl (bomb);
+        v.checksumSha256 = sha256Of (bomb);
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("would unpack to"));
+    }
+    SECTION ("zip bomb: an entry that unpacks to more than it states")
+    {
+        patchStatedSize (zip, "a.wav", 1000);                    // really 300000 bytes
+        v.checksumSha256 = sha256Of (zip);
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("unpacks to more than its header states"));
+    }
     SECTION ("missing file")
     {
         v.checksumSha256 = sha256Of (zip);
@@ -437,6 +603,240 @@ TEST_CASE ("installs refuse unverifiable, corrupt, truncated or unsafe archives"
 
     CHECK_FALSE (tmp.kits().getChildFile ("k@44100-full").exists());
     CHECK (tmp.kits().getChildFile (".partial").findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
+}
+
+TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves nothing behind", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    auto zip = makeBigKitZip (tmp.assets(), 16);              // 64 MB
+
+    KitIndexEntry entry;
+    entry.id = "big";
+    KitVariant v = makeVariant (44100, "full", true);
+    v.downloadUrl    = fileUrl (zip);
+    v.sizeBytes      = zip.getSize();
+    v.checksumSha256 = sha256Of (zip);
+
+    const auto partial = tmp.kits().getChildFile (".partial");
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    std::atomic<bool> cancel { false };
+    std::atomic<double> cancelledAt { 0.0 };
+    juce::File yaml;
+    auto r = juce::Result::ok();
+
+    SECTION ("during verification")
+    {
+        // The last downloaded chunk sets cancel, so verifying is the step that must notice it.
+        r = mgr.installVariant (entry, v,
+                                [&] (float p)
+                                {
+                                    if (p >= 1.0f && ! cancel.exchange (true))
+                                        cancelledAt = now();
+                                },
+                                cancel, yaml);
+        CHECK (r.getErrorMessage() == "Cancelled while verifying the download");
+    }
+    SECTION ("during extraction")
+    {
+        // Cancel as soon as the first sample lands in the staging folder.
+        std::thread watcher ([&]
+        {
+            while (! cancel.load())
+            {
+                for (const auto& d : partial.findChildFiles (juce::File::findDirectories, false))
+                    if (! d.findChildFiles (juce::File::findFiles, true, "*.wav").isEmpty() && ! cancel.exchange (true))
+                        cancelledAt = now();
+                std::this_thread::sleep_for (std::chrono::milliseconds (1));
+            }
+        });
+        r = mgr.installVariant (entry, v, nullptr, cancel, yaml);
+        cancel = true;                                         // stops the watcher if the install won the race
+        watcher.join();
+        CHECK (r.getErrorMessage() == "Cancelled while extracting the kit");
+    }
+
+    const auto returnedAt = now();
+    CHECK (r.failed());
+    CHECK (cancelledAt.load() > 0.0);
+    CHECK (returnedAt - cancelledAt.load() < 500.0);         // ms; well under verifying + extracting 64 MB
+    CHECK_FALSE (tmp.kits().getChildFile ("big@44100-full").exists());
+    CHECK (partial.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
+}
+
+TEST_CASE ("an install sweeps stale work files, puts stranded installs back, keeps live ones", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    const auto partial = tmp.kits().getChildFile (".partial");
+    partial.createDirectory();
+    const auto tag = [] { return juce::Uuid().toString(); };
+    const auto twoHoursAgo = juce::Time::getCurrentTime() - juce::RelativeTime::hours (2.0);
+
+    // A live install in this process, paused mid-download (after its own sweep),
+    // whose download is then made to look stale.
+    auto liveZip = makeKitZip (tmp.assets(), "Live", "Live", "44100");
+    KitIndexEntry liveEntry;
+    liveEntry.id = "live";
+    KitVariant liveV = makeVariant (44100, "full", true);
+    liveV.downloadUrl    = fileUrl (liveZip);
+    liveV.sizeBytes      = liveZip.getSize();
+    liveV.checksumSha256 = sha256Of (liveZip);
+    juce::WaitableEvent paused, resume;
+    std::atomic<bool> liveCancel { false };
+    juce::File liveYaml;
+    auto liveResult = juce::Result::ok();
+    std::thread liveJob ([&]
+    {
+        bool first = true;
+        liveResult = mgr.installVariant (liveEntry, liveV,
+                                         [&] (float)
+                                         {
+                                             if (! std::exchange (first, false))
+                                                 return;
+                                             paused.signal();
+                                             resume.wait (10000);
+                                         },
+                                         liveCancel, liveYaml);
+    });
+    REQUIRE (paused.wait (10000));
+    auto liveFiles = partial.findChildFiles (juce::File::findFiles, false, "live@44100-full-*.zip");
+    REQUIRE (liveFiles.size() == 1);
+    REQUIRE (liveFiles[0].setLastModificationTime (twoHoursAgo));
+
+    // A swap that died between its two moves: the old install sits in .partial
+    // and its directory is gone, so the sweep must put it back.
+    auto stranded = partial.getChildFile ("gone@44100-full-" + tag() + ".old");
+    REQUIRE (stranded.getChildFile ("Kit/flamkit.yaml").create().wasOk());
+    // The same, but the new install landed: the old copy is just garbage.
+    auto superseded = partial.getChildFile ("kept@44100-full-" + tag() + ".old");
+    REQUIRE (superseded.getChildFile ("Kit/flamkit.yaml").create().wasOk());
+    REQUIRE (tmp.kits().getChildFile ("kept@44100-full/Kit/flamkit.yaml").create().wasOk());
+    // Leftovers of a crashed install, untouched for two hours.
+    auto staleZip = partial.getChildFile ("x@48000-full-" + tag() + ".zip");
+    REQUIRE (staleZip.replaceWithText ("zip"));
+    REQUIRE (staleZip.setLastModificationTime (twoHoursAgo));
+    auto staleStaging = partial.getChildFile ("x@48000-full-" + tag() + ".new");
+    REQUIRE (staleStaging.getChildFile ("Kit/a.wav").create().wasOk());
+    const bool stagingAged = staleStaging.setLastModificationTime (twoHoursAgo);   // not possible on Windows
+    // Recent work may be another process's install; unknown names are not ours.
+    auto recentZip = partial.getChildFile ("y@48000-full-" + tag() + ".zip");
+    REQUIRE (recentZip.replaceWithText ("zip"));
+    auto unknown = partial.getChildFile ("notes.txt");
+    REQUIRE (unknown.replaceWithText ("keep"));
+
+    // Any install sweeps first.
+    auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
+    KitIndexEntry entry;
+    entry.id = "k";
+    KitVariant v = makeVariant (44100, "full", true);
+    v.downloadUrl    = fileUrl (zip);
+    v.checksumSha256 = sha256Of (zip);
+    juce::File yaml;
+    auto r = install (mgr, entry, v, yaml);
+    INFO (r.getErrorMessage());
+    CHECK (r.wasOk());
+
+    CHECK (liveFiles[0].existsAsFile());                      // checked before the live job resumes
+    resume.signal();
+    liveJob.join();
+    INFO (liveResult.getErrorMessage());
+    CHECK (liveResult.wasOk());                               // its download was left alone
+
+    CHECK_FALSE (stranded.exists());
+    CHECK (tmp.kits().getChildFile ("gone@44100-full/Kit/flamkit.yaml").existsAsFile());
+    CHECK_FALSE (superseded.exists());
+    CHECK (tmp.kits().getChildFile ("kept@44100-full/Kit/flamkit.yaml").existsAsFile());
+    CHECK_FALSE (staleZip.exists());
+    if (stagingAged)
+        CHECK_FALSE (staleStaging.exists());
+    CHECK (recentZip.existsAsFile());
+    CHECK (unknown.existsAsFile());
+}
+
+TEST_CASE ("ids differing only in case cannot download into one directory at once", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    auto zip = makeBigKitZip (tmp.assets(), 16);              // slow enough to still be running
+    const auto sha = sha256Of (zip);
+    const auto indexFor = [&] (const juce::String& id)
+    {
+        return R"({ "formatVersion": 2, "kits": [ { "id": ")" + id + R"(", "nativeSampleRate": 44100,
+            "variants": [ { "sampleRate": 44100, "depth": "full", "downloadUrl": ")" + fileUrl (zip)
+            + R"(", "sizeBytes": )" + juce::String (zip.getSize()) + R"(, "checksumSha256": ")" + sha + R"(" } ] } ] })";
+    };
+
+    mgr.setIndexFromJson (indexFor ("Kit"), "r");
+    mgr.downloadKit ("Kit", 44100.0);
+    mgr.setIndexFromJson (indexFor ("kit"), "r");            // a later index changed the id's case
+    mgr.downloadKit ("kit", 44100.0);
+    events.pump ([&] { return events.completed.size() + events.failed.size() >= 2; }, 60000);
+    mgr.removeListener (&events);
+
+    CHECK (events.failed == juce::StringArray { "kit: This kit variant is already downloading" });
+    CHECK (events.completed == juce::StringArray { "Kit" });
+    juce::StringArray dirs;
+    for (const auto& d : tmp.kits().findChildFiles (juce::File::findDirectories, false))
+        dirs.add (d.getFileName());
+    dirs.sort (false);
+    CHECK (dirs == juce::StringArray { ".partial", "Kit@44100-full" });
+}
+
+TEST_CASE ("cover images are cached per image URL, not per kit id", "[repository]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    // Two repositories' kits with the same id and different covers.
+    KitIndexEntry a, b;
+    a.id = b.id = "k";
+    a.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("a.png"), juce::Colours::red));
+    b.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("b.png"), juce::Colours::blue));
+    mgr.getCoverImage (a);
+    mgr.getCoverImage (b);
+    events.pump ([&] { return events.covers.size() >= 2; }, 30000);
+    mgr.removeListener (&events);
+
+    REQUIRE (events.covers.size() == 2);
+    std::set<juce::uint32> colours;
+    for (const auto& [id, img] : events.covers)
+        colours.insert (img.getPixelAt (0, 0).getARGB());
+    CHECK (colours == std::set<juce::uint32> { juce::Colours::red.getARGB(), juce::Colours::blue.getARGB() });
+    CHECK (tmp.dir.getChildFile ("cache/covers").findChildFiles (juce::File::findFiles, false, "k-*.png").size() == 2);
+}
+
+TEST_CASE ("cover images over 8 MB are not fetched", "[repository]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    // Both decode (the padding is ignored); only the size differs.
+    KitIndexEntry small, big;
+    small.id = "small";
+    big.id   = "big";
+    small.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("small.png"), juce::Colours::red, (8 << 20)));
+    big.coverImageUrl   = fileUrl (writePng (tmp.assets().getChildFile ("big.png"), juce::Colours::red, (8 << 20) + 1));
+    mgr.getCoverImage (small);
+    mgr.getCoverImage (big);
+    events.pump ({}, 2000);                                   // reading 8 MB from disk takes milliseconds
+    mgr.removeListener (&events);
+
+    REQUIRE (events.covers.size() == 1);
+    CHECK (events.covers[0].first == "small");
+    CHECK (tmp.dir.getChildFile ("cache/covers").findChildFiles (juce::File::findFiles, false, "big-*").isEmpty());
 }
 
 TEST_CASE ("a pre-variant install still counts as installed", "[repository][install]")

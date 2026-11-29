@@ -570,7 +570,11 @@ Store repository configuration in `~/.flamkit/repositories.json`:
    - *Implemented:* kit ids and depth labels must be safe path components
      (`[A-Za-z0-9._-]`, no leading dot). Archives containing symlinks, absolute
      paths or `..` entries are refused. Extraction goes to a staging folder that
-     is moved into place only after it succeeds.
+     is moved into place only after it succeeds. Downloads are capped at their
+     stated size (4 GiB if none), archives at 32 GiB unpacked or the free disk
+     space, cover images at 8 MB. Cancellation reaches the download, the
+     SHA-256 and the extraction. Stale work files in `kits/.partial/` are
+     swept, and a stranded previous install is put back.
 
 4. **User Consent**
    - Require explicit user action for downloads
