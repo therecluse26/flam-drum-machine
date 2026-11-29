@@ -209,6 +209,51 @@ juce::Result install (RepositoryManager& mgr, const KitIndexEntry& entry, const 
     return mgr.installVariant (entry, v, nullptr, cancel, yamlOut);
 }
 
+/** Records listener callbacks; pump() runs the message loop that delivers them. */
+struct RecordingListener : RepositoryManager::Listener
+{
+    juce::StringArray completed, failed;
+    std::vector<std::pair<juce::String, juce::Image>> covers;
+    std::function<bool()> done;
+
+    void repositoryRefreshed() override {}
+    void repositoryFetchFailed (const juce::String&, const juce::String&) override {}
+    void kitDownloadProgress (const juce::String&, float) override {}
+    void kitDownloadComplete (const juce::String& id, const juce::File&) override { completed.add (id); check(); }
+    void kitDownloadFailed (const juce::String& id, const juce::String& e) override { failed.add (id + ": " + e); check(); }
+    void coverImageReady (const juce::String& id, const juce::Image& img) override { covers.emplace_back (id, img); check(); }
+
+    void check()
+    {
+        if (done && done())
+            juce::MessageManager::getInstance()->stopDispatchLoop();
+    }
+
+    /** Dispatch messages until `until` holds (never, if empty) or `timeoutMs` passes.
+        Once per ScopedMessageManager: a stopped loop cannot be run again. */
+    void pump (std::function<bool()> until, int timeoutMs)
+    {
+        done = std::move (until);
+        juce::Timer::callAfterDelay (timeoutMs, [] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
+        juce::MessageManager::getInstance()->runDispatchLoop();
+        done = nullptr;
+    }
+};
+
+/** Write an 8x8 PNG of one colour, zero-padded to `padTo` bytes (decoders ignore the tail). */
+juce::File writePng (const juce::File& f, juce::Colour colour, size_t padTo = 0)
+{
+    juce::Image img (juce::Image::RGB, 8, 8, false);
+    img.clear (img.getBounds(), colour);
+    juce::MemoryOutputStream mo;
+    REQUIRE (juce::PNGImageFormat().writeImageToStream (img, mo));
+    if (mo.getDataSize() < padTo)
+        mo.writeRepeatedByte (0, padTo - mo.getDataSize());
+    f.getParentDirectory().createDirectory();
+    REQUIRE (f.replaceWithData (mo.getData(), mo.getDataSize()));
+    return f;
+}
+
 } // namespace
 
 // =============================================================================
@@ -303,6 +348,23 @@ TEST_CASE ("index parsing rejects unsafe ids and malformed variants", "[reposito
     CHECK_FALSE (kitindex::isSafePathComponent ("a\\b"));
     CHECK_FALSE (kitindex::isSafePathComponent ("C:"));
     CHECK_FALSE (kitindex::isSafePathComponent (""));
+}
+
+TEST_CASE ("index parsing keeps the first of two ids that differ only in case", "[repository]")
+{
+    auto res = kitindex::parseIndex (R"({ "kits": [
+        { "id": "Kit", "name": "First",  "downloadUrl": "https://example.invalid/a.zip" },
+        { "id": "kit", "name": "Second", "downloadUrl": "https://example.invalid/b.zip" },
+        { "id": "other", "downloadUrl": "https://example.invalid/c.zip" } ] })", "r");
+    REQUIRE (res.kits.size() == 2);
+    CHECK (res.kits[0].name == "First");
+    CHECK (res.kits[1].id == "other");
+    REQUIRE (res.warnings.size() == 1);
+    CHECK (res.warnings[0].contains ("listed twice"));
+
+    // The same rule merges several repositories' indices (first repository wins).
+    CHECK (kitindex::hasKitId (res.kits, "KIT"));
+    CHECK_FALSE (kitindex::hasKitId (res.kits, "kit2"));
 }
 
 TEST_CASE ("index v2 with no usable variants falls back to the legacy archive", "[repository]")
@@ -691,6 +753,65 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
         CHECK_FALSE (staleStaging.exists());
     CHECK (recentZip.existsAsFile());
     CHECK (unknown.existsAsFile());
+}
+
+TEST_CASE ("ids differing only in case cannot download into one directory at once", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    auto zip = makeBigKitZip (tmp.assets(), 16);              // slow enough to still be running
+    const auto sha = sha256Of (zip);
+    const auto indexFor = [&] (const juce::String& id)
+    {
+        return R"({ "formatVersion": 2, "kits": [ { "id": ")" + id + R"(", "nativeSampleRate": 44100,
+            "variants": [ { "sampleRate": 44100, "depth": "full", "downloadUrl": ")" + fileUrl (zip)
+            + R"(", "sizeBytes": )" + juce::String (zip.getSize()) + R"(, "checksumSha256": ")" + sha + R"(" } ] } ] })";
+    };
+
+    mgr.setIndexFromJson (indexFor ("Kit"), "r");
+    mgr.downloadKit ("Kit", 44100.0);
+    mgr.setIndexFromJson (indexFor ("kit"), "r");            // a later index changed the id's case
+    mgr.downloadKit ("kit", 44100.0);
+    events.pump ([&] { return events.completed.size() + events.failed.size() >= 2; }, 60000);
+    mgr.removeListener (&events);
+
+    CHECK (events.failed == juce::StringArray { "kit: This kit variant is already downloading" });
+    CHECK (events.completed == juce::StringArray { "Kit" });
+    juce::StringArray dirs;
+    for (const auto& d : tmp.kits().findChildFiles (juce::File::findDirectories, false))
+        dirs.add (d.getFileName());
+    dirs.sort (false);
+    CHECK (dirs == juce::StringArray { ".partial", "Kit@44100-full" });
+}
+
+TEST_CASE ("cover images are cached per image URL, not per kit id", "[repository]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    // Two repositories' kits with the same id and different covers.
+    KitIndexEntry a, b;
+    a.id = b.id = "k";
+    a.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("a.png"), juce::Colours::red));
+    b.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("b.png"), juce::Colours::blue));
+    mgr.getCoverImage (a);
+    mgr.getCoverImage (b);
+    events.pump ([&] { return events.covers.size() >= 2; }, 30000);
+    mgr.removeListener (&events);
+
+    REQUIRE (events.covers.size() == 2);
+    std::set<juce::uint32> colours;
+    for (const auto& [id, img] : events.covers)
+        colours.insert (img.getPixelAt (0, 0).getARGB());
+    CHECK (colours == std::set<juce::uint32> { juce::Colours::red.getARGB(), juce::Colours::blue.getARGB() });
+    CHECK (tmp.dir.getChildFile ("cache/covers").findChildFiles (juce::File::findFiles, false, "k-*.png").size() == 2);
 }
 
 TEST_CASE ("a pre-variant install still counts as installed", "[repository][install]")

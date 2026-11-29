@@ -386,7 +386,18 @@ void RepositoryManager::refreshAllIndices()
             for (const auto& w : parsed.warnings)
                 DBG ("RepositoryManager: " << url << ": " << w);
             for (auto& k : parsed.kits)
+            {
+                // Ids are not namespaced per repository (they name install and cover
+                // paths), so the first repository to list one keeps it; the official
+                // repository is always first.
+                if (kitindex::hasKitId (merged, k.id))
+                {
+                    DBG ("RepositoryManager: " << url << ": kit id '" << k.id
+                                               << "' is already listed by another repository; skipped");
+                    continue;
+                }
                 merged.push_back (std::move (k));
+            }
         }
 
         if (shuttingDown_.load()) return;
@@ -462,18 +473,19 @@ void RepositoryManager::downloadKit (const juce::String& kitId, double preferred
         return;
     }
     const auto variant = entry.variants[(size_t) index];
-    const auto dirName = kitindex::installDirName (entry.id, variant);
+    // Keyed ignoring case: on macOS and Windows "Kit@44100" and "kit@44100" are one directory.
+    const auto flightKey = kitindex::installDirName (entry.id, variant).toLowerCase();
 
     {
         const std::lock_guard<std::mutex> lock (inFlightLock_);
-        if (! inFlight_.insert (dirName).second)
+        if (! inFlight_.insert (flightKey).second)
         {
             notifyFailed (kitId, "This kit variant is already downloading");
             return;
         }
     }
 
-    threadPool_.addJob ([this, entry, variant, dirName]()
+    threadPool_.addJob ([this, entry, variant, flightKey]()
     {
         const auto id = entry.id;
         float lastNotified = -1.0f;
@@ -494,7 +506,7 @@ void RepositoryManager::downloadKit (const juce::String& kitId, double preferred
 
         {
             const std::lock_guard<std::mutex> lock (inFlightLock_);
-            inFlight_.erase (dirName);
+            inFlight_.erase (flightKey);
         }
 
         if (shuttingDown_.load())
@@ -713,7 +725,9 @@ void RepositoryManager::getCoverImage (const KitIndexEntry& entry)
     {
         if (shuttingDown_.load()) return;
 
-        auto cacheFile = coverCacheFile (kitId);
+        // Keyed by the image URL as well as the id: ids are not namespaced per
+        // repository, and a kit that changes its cover gets the new one.
+        auto cacheFile = coverCacheFile (kitId + "-" + juce::SHA256 (imgUrl.toUTF8()).toHexString().substring (0, 16));
 
         // Serve from disk cache if already downloaded.
         if (cacheFile.existsAsFile())
@@ -739,8 +753,10 @@ void RepositoryManager::getCoverImage (const KitIndexEntry& entry)
         auto img = juce::ImageFileFormat::loadFrom (*stream);
         if (!img.isValid() || shuttingDown_.load()) return;
 
-        // Write PNG to the covers cache directory.
-        cacheFile.getParentDirectory().createDirectory();
+        // Write PNG to the covers cache directory. A second attempt covers a
+        // concurrent cover job creating the same folders first (mkdir EEXIST).
+        if (cacheFile.getParentDirectory().createDirectory().failed())
+            cacheFile.getParentDirectory().createDirectory();
         juce::FileOutputStream fos (cacheFile);
         if (fos.openedOk())
         {
@@ -805,12 +821,12 @@ juce::File RepositoryManager::defaultKitsRoot()
                .getChildFile ("FlamKit/kits");
 }
 
-juce::File RepositoryManager::coverCacheFile (const juce::String& kitId) const
+juce::File RepositoryManager::coverCacheFile (const juce::String& key) const
 {
-    // <...>/FlamKit/kits -> <...>/FlamKit/cache/covers
+    // <...>/FlamKit/kits -> <...>/FlamKit/cache/covers/<key>.png (key: "<id>-<url hash>")
     return kitsRoot_.getSiblingFile ("cache")
                .getChildFile ("covers")
-               .getChildFile (kitId + ".png");
+               .getChildFile (key + ".png");
 }
 
 void RepositoryManager::markInstalled (std::vector<KitIndexEntry>& kits) const

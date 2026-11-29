@@ -162,12 +162,22 @@ inline std::optional<KitVariant> parseVariant (const juce::var& vv, const KitInd
 
 } // namespace detail
 
+/** True if `kits` lists `id`, ignoring case: ids name install directories, and
+    the macOS and Windows file systems ignore case. */
+inline bool hasKitId (const std::vector<KitIndexEntry>& kits, const juce::String& id)
+{
+    for (const auto& k : kits)
+        if (k.id.equalsIgnoreCase (id))
+            return true;
+    return false;
+}
+
 /**
  * Parse a repository index. Accepts formatVersion 1 (one downloadUrl per kit)
  * and 2 (a "variants" array per kit). A newer formatVersion is parsed
  * best-effort: index changes are additive by contract, so known fields keep
  * their meaning and unknown ones are ignored. Kits with unsafe ids are skipped
- * (the id becomes a directory name).
+ * (the id becomes a directory name), as is a repeat of an earlier id (ignoring case).
  */
 inline ParseResult parseIndex (const juce::String& json, const juce::String& repoName)
 {
@@ -229,6 +239,11 @@ inline ParseResult parseIndex (const juce::String& json, const juce::String& rep
         if (! isSafePathComponent (entry.id))
         {
             res.warnings.add ("kit id '" + entry.id + "' is not a safe directory name; skipped");
+            continue;
+        }
+        if (hasKitId (res.kits, entry.id))
+        {
+            res.warnings.add ("kit id '" + entry.id + "' is listed twice (ids ignore case); skipped");
             continue;
         }
 

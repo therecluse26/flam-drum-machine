@@ -172,7 +172,7 @@ private:
     // Path helpers
     // -------------------------------------------------------------------------
     static juce::File defaultKitsRoot();
-    juce::File coverCacheFile (const juce::String& kitId) const;
+    juce::File coverCacheFile (const juce::String& key) const;
     /** Set variant.isInstalled / entry.isInstalled from what is on disk. */
     void       markInstalled  (std::vector<KitIndexEntry>& kits) const;
 
