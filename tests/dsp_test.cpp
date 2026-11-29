@@ -393,10 +393,12 @@ TEST_CASE("The master EQ equalises both channels of the Main Mix", "[dsp][eq][mi
         juce::AudioBuffer<float> outBlock(2 + Mixer::maxChannels, blockSize);
         for (int pos = 0; pos < frames; pos += blockSize)
         {
-            const juce::AudioBuffer<float> in(input.getArrayOfWritePointers(), 1, pos, blockSize);
-            mixer.process(in, outBlock, blockSize);
+            // 48000 is not a multiple of 256: the last block is short, and must not read past the input.
+            const int count = juce::jmin(blockSize, frames - pos);
+            const juce::AudioBuffer<float> in(input.getArrayOfWritePointers(), 1, pos, count);
+            mixer.process(in, outBlock, count);
             for (int ch = 0; ch < 2; ++ch)
-                output.copyFrom(ch, pos, outBlock, ch, 0, blockSize);
+                output.copyFrom(ch, pos, outBlock, ch, 0, count);
         }
         return output;
     };
