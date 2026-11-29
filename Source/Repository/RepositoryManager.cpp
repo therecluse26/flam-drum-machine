@@ -211,8 +211,10 @@ juce::String sha256Of (const juce::File& file, int64_t offset, int64_t length, c
 }
 
 /** Extract an archive that passed checkArchiveEntries() into `dir`, one entry at a
-    time, polling `cancel` between chunks (a single sample can be hundreds of MB). */
-juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const std::atomic<bool>& cancel)
+    time, polling `cancel` between chunks (a single sample can be hundreds of MB).
+    `onFile`, if set, is called with each file once it is written. */
+juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const std::atomic<bool>& cancel,
+                             const std::function<void (const juce::File&)>& onFile)
 {
     juce::HeapBlock<char> chunk (kDownloadChunkBytes);
     for (int i = 0; i < zip.getNumEntries(); ++i)
@@ -260,6 +262,8 @@ juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const st
             return juce::Result::fail ("Cannot write " + target.getFullPathName() + ": " + out.getStatus().getErrorMessage());
         if (written != e->uncompressedSize)
             return juce::Result::fail ("Archive entry " + name + " is truncated or corrupt");
+        if (onFile)
+            onFile (target);
     }
     return juce::Result::ok();
 }
@@ -654,7 +658,7 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
                                        + juce::File::descriptionOfSizeInBytes (freeBytes) + " is free");
         if (! staging.createDirectory())
             return juce::Result::fail ("Cannot create " + staging.getFullPathName());
-        r = extractArchive (zip, staging, cancel);
+        r = extractArchive (zip, staging, cancel, onFileExtracted);
         if (r.failed())
             return r.getErrorMessage() == kCancelledExtracting
                        ? r : juce::Result::fail ("ZIP extraction failed: " + r.getErrorMessage());

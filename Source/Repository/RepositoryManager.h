@@ -146,6 +146,11 @@ public:
                                  const ProgressFn& progress, const std::atomic<bool>& cancel,
                                  juce::File& kitYamlOut) const;
 
+    /** Test seam: if set, installVariant() calls it on its own thread with each
+        file it has just extracted into its staging folder. Set it before an
+        install starts. */
+    std::function<void (const juce::File&)> onFileExtracted;
+
     /**
      * Async fetch/cache of cover art for an entry. If the cover is already
      * cached on disk it is loaded directly without a network request.

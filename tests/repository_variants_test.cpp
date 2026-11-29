@@ -10,7 +10,6 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 
-#include <chrono>
 #include <thread>
 
 using namespace flam;
@@ -609,25 +608,33 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
     ScopedMessageManager mm;
     TempRoot tmp;
     RepositoryManager mgr (tmp.kits());
-    auto zip = makeBigKitZip (tmp.assets(), 16);              // 64 MB
 
     KitIndexEntry entry;
     entry.id = "big";
     KitVariant v = makeVariant (44100, "full", true);
-    v.downloadUrl    = fileUrl (zip);
-    v.sizeBytes      = zip.getSize();
-    v.checksumSha256 = sha256Of (zip);
+    const auto publish = [&] (const juce::File& zip)
+    {
+        v.downloadUrl    = fileUrl (zip);
+        v.sizeBytes      = zip.getSize();
+        v.checksumSha256 = sha256Of (zip);
+    };
 
     const auto partial = tmp.kits().getChildFile (".partial");
     const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
     std::atomic<bool> cancel { false };
-    std::atomic<double> cancelledAt { 0.0 };
     juce::File yaml;
     auto r = juce::Result::ok();
 
     SECTION ("during verification")
     {
-        // The last downloaded chunk sets cancel, so verifying is the step that must notice it.
+        // The last downloaded chunk sets cancel, so verifying is the step that must
+        // notice it: stopping must take far less than hashing the whole archive,
+        // timed here on this machine as it is (sanitizers, load).
+        const auto zip = makeBigKitZip (tmp.assets(), 4);    // 16 MB
+        const auto hashStart = now();
+        publish (zip);
+        const auto hashMs = now() - hashStart;
+        double cancelledAt = 0.0;
         r = mgr.installVariant (entry, v,
                                 [&] (float p)
                                 {
@@ -635,31 +642,29 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
                                         cancelledAt = now();
                                 },
                                 cancel, yaml);
+        const auto stopMs = now() - cancelledAt;
         CHECK (r.getErrorMessage() == "Cancelled while verifying the download");
+        REQUIRE (cancelledAt > 0.0);
+        INFO ("stopped in " << stopMs << " ms; a full hash takes " << hashMs << " ms");
+        CHECK (stopMs < hashMs / 2);
     }
     SECTION ("during extraction")
     {
-        // Cancel as soon as the first sample lands in the staging folder.
-        std::thread watcher ([&]
+        // Cancel when the first sample has been written (a hook, so no race with a
+        // watcher): the install must stop at the next entry, not after the last.
+        publish (makeBigKitZip (tmp.assets(), 4, 256 << 10));
+        int samples = 0;
+        mgr.onFileExtracted = [&] (const juce::File& f)
         {
-            while (! cancel.load())
-            {
-                for (const auto& d : partial.findChildFiles (juce::File::findDirectories, false))
-                    if (! d.findChildFiles (juce::File::findFiles, true, "*.wav").isEmpty() && ! cancel.exchange (true))
-                        cancelledAt = now();
-                std::this_thread::sleep_for (std::chrono::milliseconds (1));
-            }
-        });
+            if (f.hasFileExtension ("wav") && ++samples == 1)
+                cancel = true;
+        };
         r = mgr.installVariant (entry, v, nullptr, cancel, yaml);
-        cancel = true;                                         // stops the watcher if the install won the race
-        watcher.join();
         CHECK (r.getErrorMessage() == "Cancelled while extracting the kit");
+        CHECK (samples == 1);
     }
 
-    const auto returnedAt = now();
     CHECK (r.failed());
-    CHECK (cancelledAt.load() > 0.0);
-    CHECK (returnedAt - cancelledAt.load() < 500.0);         // ms; well under verifying + extracting 64 MB
     CHECK_FALSE (tmp.kits().getChildFile ("big@44100-full").exists());
     CHECK (partial.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
 }
