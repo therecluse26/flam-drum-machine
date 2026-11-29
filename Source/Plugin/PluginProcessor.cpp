@@ -228,6 +228,7 @@ bool FlamAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) cons
 void FlamAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
+    engine.setNonRealtime(isNonRealtime());
     const int numSamples = buffer.getNumSamples();
 
     updateEngineParameters();
