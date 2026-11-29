@@ -4,12 +4,11 @@
 
 #include "KitSession.h"
 #include "../Formats/FlamKitLoader.h"
+#include "../Repository/KitIndex.h"
 
 namespace flam {
 
 namespace {
-
-const juce::String kKitFileName = "flamkit.yaml";
 
 juce::File fileFromPath(const juce::String& path)
 {
@@ -121,18 +120,24 @@ juce::File findKit(const KitReference& reference, const juce::Array<juce::File>&
         return matchesIdentity(candidate, reference);
     };
 
+    // The kits below each root, plain kit directories and repository installs alike (an
+    // install keeps its kit one level down, in the archive's folder).
+    std::vector<juce::Array<juce::File>> candidates;
+    for (const auto& root : roots)
+        candidates.push_back(kitindex::kitFilesBelow(root));
+
     // 1. Same directory name under a known root (the common "moved the kits folder" case).
     if (reference.dirName.isNotEmpty())
-        for (const auto& root : roots)
-            if (auto candidate = root.getChildFile(reference.dirName).getChildFile(kKitFileName);
-                tryCandidate(candidate))
-                return candidate;
+        for (const auto& kits : candidates)
+            for (const auto& candidate : kits)
+                if (candidate.getParentDirectory().getFileName() == reference.dirName && tryCandidate(candidate))
+                    return candidate;
 
     // 2. Kit directory renamed: match on the kit name alone.
     if (reference.name.isNotEmpty())
-        for (const auto& root : roots)
-            for (const auto& dir : root.findChildFiles(juce::File::findDirectories, false))
-                if (auto candidate = dir.getChildFile(kKitFileName); tryCandidate(candidate))
+        for (const auto& kits : candidates)
+            for (const auto& candidate : kits)
+                if (tryCandidate(candidate))
                     return candidate;
 
     return {};

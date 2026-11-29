@@ -598,6 +598,30 @@ TEST_CASE ("installed siblings are found by kit id and exact depth", "[repositor
     CHECK (kitindex::chooseInstalledVariant ({}, 48000, 48000) == -1);
 }
 
+TEST_CASE ("a search root lists plain kits and repository installs alike", "[repository][install]")
+{
+    TempRoot tmp;
+    const auto variant = writeInstall (tmp.kits(), "testkit", 48000, "full", false, "Archive Folder");
+    auto legacy = tmp.kits().getChildFile ("oldkit/Old Kit/flamkit.yaml");
+    auto plain  = tmp.kits().getChildFile ("Plain/flamkit.yaml");
+    for (const auto& f : { legacy, plain })
+    {
+        REQUIRE (f.getParentDirectory().createDirectory());
+        REQUIRE (f.replaceWithText ("name: X\n"));
+    }
+    // Too deep to be a kit directory of this root; sample folders are never walked.
+    auto deep = tmp.kits().getChildFile ("a/b/c/flamkit.yaml");
+    REQUIRE (deep.getParentDirectory().createDirectory());
+    REQUIRE (deep.replaceWithText ("name: Deep\n"));
+
+    const auto kits = kitindex::kitFilesBelow (tmp.kits());
+    CHECK (kits.size() == 3);
+    CHECK (kits.contains (variant));
+    CHECK (kits.contains (legacy));
+    CHECK (kits.contains (plain));
+    CHECK (kitindex::kitFilesBelow (tmp.dir.getChildFile ("missing")).isEmpty());
+}
+
 TEST_CASE ("the browser offers the session-rate variant only when another rate is installed", "[repository]")
 {
     auto result = kitindex::parseIndex (v2Index(), "r");

@@ -439,6 +439,44 @@ inline std::vector<InstalledVariant> scanInstalled (const juce::File& kitsRoot, 
     return out;
 }
 
+/**
+ * The kit files of the kit directories directly below `root`, as a search for a moved kit sees
+ * them: <dir>/flamkit.yaml for a plain kit directory, and for a repository install
+ * (<dir>/<archive folder>/flamkit.yaml, with or without a manifest) the kit file readInstall()
+ * resolves. Directory listings only: sample folders are never walked. Sorted by directory.
+ */
+inline juce::Array<juce::File> kitFilesBelow (const juce::File& root)
+{
+    juce::Array<juce::File> out;
+    if (! root.isDirectory())
+        return out;
+
+    auto dirs = root.findChildFiles (juce::File::findDirectories, false);
+    dirs.sort();
+    for (const auto& dir : dirs)
+    {
+        if (const auto direct = dir.getChildFile ("flamkit.yaml"); direct.existsAsFile())
+        {
+            out.addIfNotAlreadyThere (direct);
+        }
+        else if (dir.getChildFile (kInstallManifestName).existsAsFile())
+        {
+            if (const auto iv = readInstall (dir))
+                out.addIfNotAlreadyThere (iv->kitYaml);
+        }
+        else
+        {
+            // A pre-variant install, or a folder of kits: one level further, no deeper.
+            auto inner = dir.findChildFiles (juce::File::findDirectories, false);
+            inner.sort();
+            for (const auto& sub : inner)
+                if (const auto nested = sub.getChildFile ("flamkit.yaml"); nested.existsAsFile())
+                    out.addIfNotAlreadyThere (nested);
+        }
+    }
+    return out;
+}
+
 /** Is this exact variant installed (its directory holds a matching manifest and kit file)? */
 inline bool isVariantInstalled (const juce::File& kitsRoot, const juce::String& kitId, const KitVariant& v)
 {

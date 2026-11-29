@@ -58,8 +58,9 @@ struct KitReference
 
 /**
  * Finds the flamkit.yaml a reference points to: the saved path if it still exists, otherwise a
- * kit under one of searchRoots (a root's direct sub-directories are kit directories) whose
- * directory name and kit name match. When the reference has a name, a candidate is accepted
+ * kit under one of searchRoots whose directory name and kit name match. A root's direct
+ * sub-directories are kit directories, or repository installs whose kit sits one level further
+ * down (kitindex::kitFilesBelow()). When the reference has a name, a candidate is accepted
  * only if its name matches, so another kit is never substituted. Returns File{} if not found.
  * Does file I/O and YAML parsing — call from a background thread.
  */

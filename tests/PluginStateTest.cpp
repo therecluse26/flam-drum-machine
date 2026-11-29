@@ -490,6 +490,42 @@ TEST_CASE("A moved kit is found again by its identity", "[plugin][state]")
     checkSessionRestored(restored, 4);
 }
 
+TEST_CASE("A moved kit is found among repository installs", "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto library = scratch.root.getChildFile("library");
+    const auto kitFile = writeKit(library, "fixture-kit", "Fixture Kit", 4);
+    const auto saved = makeSession(kitFile, 4);
+    REQUIRE(library.getChildFile("fixture-kit").deleteRecursively());
+
+    // The repository kits directory keeps each kit one level down, in the archive's folder:
+    // <kits>/<id>[@<rate>-<depth>]/<folder>/flamkit.yaml, with or without an install manifest.
+    const bool withManifest = GENERATE(false, true);
+    const juce::String folder = GENERATE(as<juce::String>(), "fixture-kit", "Fixture Kit 1.0");
+    INFO((withManifest ? "variant install" : "pre-variant install") << ", folder " << folder);
+
+    const auto kits = scratch.root.getChildFile("kits");
+    const auto install = kits.getChildFile(withManifest ? "fixture@48000-full" : "fixture");
+    const auto installed = writeKit(install, folder, "Fixture Kit", 4);
+    if (withManifest)
+        REQUIRE(install.getChildFile("flamkit-install.json")
+                    .replaceWithText("{ \"kind\": \"flamkit-install\", \"schema\": 1, \"kitId\": \"fixture\", "
+                                     "\"sampleRate\": 48000, \"depth\": \"full\", \"kitFile\": \""
+                                     + folder + "/flamkit.yaml\" }"));
+
+    FlamAudioProcessor restored;
+    restored.setKitLocations(locations({}, { kits }));
+    restore(restored, saved);
+    prepare(restored);
+    REQUIRE(restored.waitForKitLoad(kLoadTimeoutMs));
+
+    const auto snapshot = restored.getKitSnapshot();
+    CHECK(snapshot.status == KitStatus::Loaded);
+    CHECK(snapshot.file == installed);
+    checkSessionRestored(restored, 4);
+}
+
 TEST_CASE("Saving while a restore is in flight keeps the pending state", "[plugin][state]")
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
