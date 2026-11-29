@@ -89,6 +89,12 @@ public:
         stopTimer();
     }
 
+    /** Re-read the master section from the mixer (e.g. after a session restore). */
+    void refreshFromMixer()
+    {
+        updateFromMixer();
+    }
+
     void paint(juce::Graphics& g) override
     {
         // Master strip — gradient with warm tint + blue left accent line

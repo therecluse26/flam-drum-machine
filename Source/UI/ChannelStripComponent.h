@@ -272,9 +272,11 @@ private:
         panKnob.setEnabled(isMainMix);
         soloButton.setEnabled(isMainMix);
         muteButton.setEnabled(isMainMix);
-        eqButton.setEnabled(isMainMix);
-        saturationButton.setEnabled(isMainMix);
-        compressorButton.setEnabled(isMainMix);
+        // FXButtonComponent::setEnabled() is the FX power toggle, not interactivity; calling it
+        // here showed every FX as on/off by routing and hid the restored FX state.
+        eqButton.juce::Component::setEnabled(isMainMix);
+        saturationButton.juce::Component::setEnabled(isMainMix);
+        compressorButton.juce::Component::setEnabled(isMainMix);
 
         // Visual feedback for disabled state
         volumeFader.setAlpha(isMainMix ? 1.0f : 0.5f);
