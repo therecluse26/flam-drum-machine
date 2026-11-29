@@ -37,6 +37,7 @@ public:
     {
         float* gainScratch{nullptr};   // RENDER_CHUNK floats, owned by the caller
         bool nonRealtime{false};       // wait for late disk data instead of playing silence
+        juce::uint32 deadlineMs{0};    // non-realtime: every wait gives up at this millisecond counter
     };
 
     explicit SampleVoice(SampleStreamingManager* streamer = nullptr, int streamSlot = -1);

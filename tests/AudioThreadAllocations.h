@@ -1,9 +1,12 @@
 // AudioThreadAllocations.h — counts heap calls made inside a scope, for tests that
 // assert the audio path doesn't allocate or free.
 //
-// Interposes malloc/free/calloc/realloc (operator new and delete go through them) on
-// glibc builds. Off under ASan/TSan/MSan, which interpose the allocator themselves;
-// tests then skip the assertion.
+// glibc builds interpose every allocation entry point (malloc, free, calloc, realloc,
+// memalign, aligned_alloc, posix_memalign, valloc, pvalloc; operator new and delete, plain
+// and aligned, go through them). Sanitizer builds, whose allocator must not be bypassed,
+// count through the sanitizer's malloc/free hooks instead (under TSan an aligned_alloc or
+// posix_memalign is seen only when freed). Elsewhere counting is off and tests skip the
+// assertion.
 
 #pragma once
 

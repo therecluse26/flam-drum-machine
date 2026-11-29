@@ -33,9 +33,15 @@ struct SampleLayer;
  *
  * Threads. Consumer side (acquire/release): the consumer lock (VoiceManager's voiceLock)
  * is held, on the audio or message thread; it never allocates, frees or blocks.
- * Maintenance side: one disk worker. It only ever tries the consumer lock, because the
- * audio thread may hold it while waiting for that worker, and it frees an evicted entry
- * only once no voice plays it, so a voice never reads freed or changing audio.
+ * Maintenance side (maintain/nextFill/publish/abandon): one disk worker at a time, under its
+ * service mutex. It only ever tries the consumer lock, because the audio thread may hold it
+ * while waiting for that worker, and it frees an evicted entry only once no voice plays it,
+ * so a voice never reads freed or changing audio.
+ *
+ * The published table is written under the consumer lock, by the maintenance side or by
+ * unpublishAll()/reset(); the maintenance side reads it without that lock. So unpublishAll()
+ * and reset() require the maintenance side to be idle (the streamer's service lock held),
+ * and a fill that began before the last unpublishAll() is never published.
  */
 class ConvertedSampleCache
 {
@@ -45,6 +51,7 @@ public:
     static constexpr int ADMIT_AFTER_HITS = 2;
     static constexpr int AGING_PERIOD = 512;
     static constexpr int HIT_QUEUE_SIZE = 1024;
+    static constexpr juce::uint32 RETRY_AFTER_MS = 1000;   // a fill whose file failed tries again after this
 
     struct Entry
     {
@@ -54,6 +61,7 @@ public:
         juce::int64 filled{0};            // frames converted so far (maintenance side)
         std::atomic<int> users{0};        // voices playing it
         size_t bytes{0};
+        uint32_t epoch{0};                // the kit/rate epoch it was filled for
         bool retired{false};              // evicted; freed when users reaches 0
     };
 
@@ -66,6 +74,7 @@ public:
         uint64_t hits{0};       // voices started from an entry
         uint64_t fills{0};      // entries converted and published
         uint64_t evictions{0};
+        uint64_t abandoned{0};  // fills dropped because the file failed (retried later)
     };
 
     explicit ConvertedSampleCache(juce::SpinLock& consumerLock);
@@ -88,18 +97,22 @@ public:
      *  room for it. The same entry is returned until it is published or abandoned. */
     Entry* nextFill();
 
-    /** Publishes a fully converted entry. False when the consumer lock was busy. */
+    /** Publishes a fully converted entry. False when the consumer lock was busy. An entry
+     *  filled before the last unpublishAll() is dropped instead (its layer may be gone). */
     bool publish(Entry* entry);
 
-    /** Drops the entry being filled (its file could not be read) and stops trying it. */
+    /** Drops the entry being filled because its file could not be opened or read; the
+     *  layer is tried again after RETRY_AFTER_MS (a full file table, a busy network share). */
     void abandon(Entry* entry);
 
     // ---- Kit or rate change -----------------------------------------------------------------
 
-    /** Consumer lock held and no voice playing: no entry can be acquired after this, and
-     *  hits recorded before it are ignored. */
+    /** Consumer lock held, maintenance side idle (service lock held) and no voice playing:
+     *  no entry can be acquired after this, an unfinished fill is never published, and
+     *  hits recorded before it are ignored. Frees nothing. */
     void unpublishAll() noexcept;
-    /** Disk workers idle (service lock), after unpublishAll(): frees every entry. */
+    /** Maintenance side idle (service lock held), consumer lock NOT held, no voice playing:
+     *  empties the published table (under the consumer lock) and frees every entry. */
     void reset();
 
     void setBudget(size_t bytes) noexcept { budget.store(bytes, std::memory_order_relaxed); }
@@ -122,12 +135,14 @@ private:
         juce::int64 frames{0};
         int numChannels{0};
         double sourceRate{0.0};
-        Entry* entry{nullptr};   // cached or filling
-        bool failed{false};
+        Entry* entry{nullptr};          // cached or filling
+        bool waiting{false};            // its last fill failed: not before retryAtMs
+        juce::uint32 retryAtMs{0};
     };
 
     size_t bytesFor(const Candidate& c) const noexcept;
     bool evictFor(const Candidate& candidate, size_t needed);
+    void drop(Entry* entry);   // frees the entry being filled, without blaming the layer
     void freeEntry(Entry* entry);
     void updateCounts() noexcept;
 
@@ -154,7 +169,7 @@ private:
     std::atomic<size_t> budget{DEFAULT_BUDGET_BYTES};
     std::atomic<size_t> statBytes{0};
     std::atomic<int> statEntries{0}, statRetired{0};
-    std::atomic<uint64_t> statHits{0}, statFills{0}, statEvictions{0};
+    std::atomic<uint64_t> statHits{0}, statFills{0}, statEvictions{0}, statAbandoned{0};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ConvertedSampleCache)
 };

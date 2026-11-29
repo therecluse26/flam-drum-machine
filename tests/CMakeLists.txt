@@ -44,6 +44,9 @@ target_compile_definitions(flam-tests
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
         JUCE_STANDALONE_FILTER_WINDOW_USE_KIOSK_MODE=0
+        # Engine sources compiled here count blocking waits and file opens on the render
+        # path (Source/Core/RealtimeProbe.h); every other build compiles the probes out.
+        FLAM_RT_PROBES=1
         # Path to Tests/Fixtures/ baked at compile time so GoldenRenderTest can
         # locate fixture assets regardless of working directory at runtime.
         FLAM_TEST_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/L1Tests/Fixtures")

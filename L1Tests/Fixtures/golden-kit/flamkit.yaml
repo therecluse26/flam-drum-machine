@@ -1,7 +1,7 @@
 # Synthetic fixture kit for golden-render tests (CTEST-5).
 # Tiny generated sine-wave samples — deterministic, no real drum samples required.
-# To regenerate the WAV files: python3 Tests/Fixtures/generate_fixtures.py
-# After any change here, rebuild the golden with: GoldenRenderTest --update-golden
+# To regenerate the WAV files: python3 L1Tests/Fixtures/generate_fixtures.py
+# After any change here, rebuild the golden with: FLAM_UPDATE_GOLDEN=1 ./flam-tests "[golden_render]"
 
 name: "Golden Test Kit"
 author: "FLAM Test Suite"

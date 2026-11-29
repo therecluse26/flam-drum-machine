@@ -10,6 +10,7 @@
 #include <vector>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <thread>
 #include <mutex>
@@ -26,21 +27,34 @@ struct ConverterBank;
 /**
  * Voice allocation, choke groups, round-robin and kit lifetime.
  *
- * Threads: renderNextBlock and triggerNote run on the audio thread; triggerNote also runs
- * on the message thread (UI pads). Both take voiceLock, so voices and stream slots only
- * ever have one consumer at a time. Lock order: loadMutex -> streamer service lock ->
- * voiceLock. Neither the audio thread nor anything holding voiceLock takes the other two.
+ * Threads: renderNextBlock and triggerNote run on the audio thread; the *FromControl
+ * variants run on a control thread (UI pads). All take voiceLock, so voices and stream
+ * slots only ever have one consumer at a time. Lock order: loadMutex -> streamer service
+ * lock -> voiceLock. Neither the audio thread nor anything holding voiceLock takes the
+ * other two. A non-realtime render may hold voiceLock while it waits for the disk, so
+ * control-thread calls never wait for it long (see triggerNoteFromControl).
  *
  * Sample rates: preloads are converted to the host rate when the kit loads (the disk
  * workers convert the streamed rest), so a voice only copies. A prepareToPlay at another
  * rate rebuilds the preloads on the kit-load worker; until that publishes, triggerNote
- * starts nothing, so nothing plays at the wrong pitch.
+ * starts nothing, so nothing plays at the wrong pitch. A non-realtime render waits for it
+ * instead (BlockScope), so a bounce right after a rate change is complete.
+ *
+ * Kit readiness: every load, rebuild or clear is a request, counted from before it stops
+ * the previous one until it publishes or is cancelled; isKitLoaded() is true only while
+ * none is pending.
  */
 class VoiceManager
 {
 public:
     static constexpr int MAX_VOICES          = 128;
     static constexpr int MAX_CHOKE_GROUPS    = 16;
+
+    /** A non-realtime block waits this long for a kit load or rebuild before rendering. */
+    static constexpr int KIT_WAIT_TIMEOUT_MS = 120000;
+    /** A control-thread call gives up on voiceLock after this (it is normally held for
+     *  one block's rendering, well under a millisecond to a few). */
+    static constexpr int CONTROL_LOCK_TIMEOUT_MS = 50;
 
     // Extra slots beyond MAX_VOICES reserved for voices that are fading out after
     // a voice steal. The stolen voice is swapped here so the main slot is
@@ -60,24 +74,81 @@ public:
     /** Adds every sounding voice into outputBuffer[startSample, startSample + numSamples). */
     void renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples);
 
+    /**
+     * One host block, on the render thread (FlamEngine::processBlock holds one around its
+     * renderNextBlock calls). Non-realtime: first waits, holding no lock, for a kit load or
+     * rebuild in progress (up to setKitWaitTimeoutMs, once per set of requests; a timeout
+     * is counted, see getKitWaitTimeoutCount), then sets one deadline that every disk wait
+     * in the block shares. Real-time: does nothing, so notes during a rebuild are dropped
+     * as before. renderNextBlock outside a BlockScope sets a deadline per call.
+     */
+    class BlockScope
+    {
+    public:
+        explicit BlockScope(VoiceManager& manager);
+        ~BlockScope();
+        BlockScope(const BlockScope&) = delete;
+        BlockScope& operator=(const BlockScope&) = delete;
+
+    private:
+        VoiceManager& owner;
+    };
+
     /** Starts a one-shot hit. It sounds `sampleOffset` frames into the next render call
-     *  (FlamEngine splits blocks at MIDI events and passes 0). Allocation-free. */
+     *  (FlamEngine splits blocks at MIDI events and passes 0). Allocation-free. Waits for
+     *  voiceLock: for the render thread. */
     void triggerNote(int midiNote, float velocity, int sampleOffset);
+
+    /** triggerNote for a control thread (UI pads). Never spins for long on voiceLock: if
+     *  a non-realtime render holding it is waiting for the disk, or it stays busy for
+     *  CONTROL_LOCK_TIMEOUT_MS, the hit is dropped (counted, see getDroppedControlCount)
+     *  and false returned. A pad hit in an offline bounce is meaningless anyway, and a
+     *  deferred one would land at an arbitrary point of it. */
+    bool triggerNoteFromControl(int midiNote, float velocity, int sampleOffset);
 
     /** Releases a note's voices through their ADSR release. Not driven by MIDI note-off
      *  (drum hits are one-shot); kept for explicit callers. */
     void releaseNote(int midiNote, int sampleOffset);
+    /** releaseNote for a control thread; gives up like triggerNoteFromControl. */
+    bool releaseNoteFromControl(int midiNote, int sampleOffset);
+
+    /** Control-thread calls dropped because voiceLock was held by a waiting render. */
+    uint64_t getDroppedControlCount() const noexcept { return droppedControlCalls.load(std::memory_order_relaxed); }
+
+    /** Marks a kit load in progress until the returned request ends (it is destroyed, or
+     *  moved into loadKit, which ends it when the kit is published or cancelled). Take it
+     *  before slow work that precedes loadKit (parsing the kit file) so isKitLoaded()
+     *  never reads true in between. */
+    class KitRequest
+    {
+    public:
+        KitRequest() = default;
+        KitRequest(KitRequest&& other) noexcept;
+        KitRequest& operator=(KitRequest&& other) noexcept;
+        ~KitRequest() { end(); }
+        void end() noexcept;
+
+    private:
+        friend class VoiceManager;
+        explicit KitRequest(VoiceManager& manager) noexcept;
+        VoiceManager* owner{nullptr};
+    };
+    KitRequest beginKitRequest();
 
     /** Load/replace the kit. Cancels and joins any in-flight preload first, so it is
      *  NOT real-time safe — call only from a non-audio thread. */
     void loadKit(std::unique_ptr<DrumKit> kit);
+    /** loadKit, ending `request` once the kit is published (or the load is cancelled). */
+    void loadKit(std::unique_ptr<DrumKit> kit, KitRequest request);
     /** Clear the kit. Cancels/joins the preload worker — non-audio thread only. */
     void clearKit();
 
     void setPolyphony(int maxVoices);
     int getPolyphony() const { return maxActiveVoices.load(); }
 
-    int getActiveVoiceCount() const;  // For testing / metering
+    /** Sounding voices (testing / metering). Any thread; while a waiting render holds
+     *  voiceLock, the count published by the last render. */
+    int getActiveVoiceCount() const;
 
     void setRoundRobinEnabled(bool enabled) { useRoundRobin.store(enabled); }
     bool isRoundRobinEnabled() const { return useRoundRobin.load(); }
@@ -100,6 +171,8 @@ public:
 
     /** Times a voice needed streamed frames that hadn't arrived (played as silence). */
     uint64_t getStreamUnderrunCount() const noexcept;
+    /** Non-realtime disk waits that gave up at their block's deadline (played as silence). */
+    uint64_t getStreamWaitTimeoutCount() const noexcept;
     /** Bytes reserved for the per-voice stream rings (0 when the kit needs none). */
     size_t getStreamPoolBytes() const noexcept;
     int getStreamPoolChannels() const noexcept;
@@ -108,20 +181,38 @@ public:
      *  (diagnostics and tests). */
     SampleStreamingManager& getStreamingManager() const noexcept { return *streamingManager; }
 
-    /** The host rate the published preloads are at; 0 while a rebuild is pending. */
-    double getPreloadRate() const;
+    /** The host rate the published preloads are at; 0 while a rebuild is pending. Any
+     *  thread, lock-free. */
+    double getPreloadRate() const noexcept { return preloadRate.load(std::memory_order_acquire); }
 
-    /** Returns false while the background preload thread is still running. */
-    bool isKitLoaded() const { return !isKitLoading.load(); }
-    /** Blocks the calling thread until kit preloading is complete. CLI/test use only. */
-    void waitForKitLoaded() const { while (isKitLoading.load()) juce::Thread::sleep(10); }
+    /** False from the start of a kit load, rebuild (rate change) or clear until it has
+     *  published or been cancelled; never true in between. Lock-free. */
+    bool isKitLoaded() const noexcept { return pendingKitRequests.load(std::memory_order_acquire) == 0; }
+    /** Blocks the calling thread until no kit request is pending. CLI/test use only. */
+    void waitForKitLoaded() const { waitForKitReady(-1); }
+    /** Waits up to timeoutMs (< 0: forever) for no kit request to be pending; false on
+     *  timeout. Not real-time safe. */
+    bool waitForKitReady(int timeoutMs) const;
+    /** Counts the moments the engine became ready (the last pending request ended), from
+     *  0. Read it before a request and wait for it to grow: unlike polling isKitLoaded(),
+     *  that can't miss a whole load. */
+    uint64_t getKitReadyGeneration() const noexcept { return kitReadyGeneration.load(std::memory_order_acquire); }
+    /** Times a non-realtime block gave up waiting for a kit load or rebuild and rendered
+     *  without it. At most once per set of pending requests: the blocks after a give-up
+     *  don't wait again until another load, clear or rebuild starts. */
+    uint64_t getKitWaitTimeoutCount() const noexcept { return kitWaitTimeouts.load(std::memory_order_relaxed); }
+    /** How long a non-realtime block waits for a kit load or rebuild in progress
+     *  (default KIT_WAIT_TIMEOUT_MS). 0 (or less): never; a caller that does its own
+     *  waiting, like the plugin, sets this. Real-time blocks never wait. */
+    void setKitWaitTimeoutMs(int ms) noexcept { kitWaitTimeoutMs.store(juce::jmax(0, ms), std::memory_order_relaxed); }
+    int getKitWaitTimeoutMs() const noexcept { return kitWaitTimeoutMs.load(std::memory_order_relaxed); }
 
     /**
      * Get the number of output channels required for the currently loaded kit.
      * Returns the maximum channel count across all samples in the kit.
-     * Defaults to 2 (stereo) if no kit is loaded.
+     * Defaults to 2 (stereo) if no kit is loaded. Any thread, lock-free.
      */
-    int getRequiredChannelCount() const;
+    int getRequiredChannelCount() const noexcept { return requiredChannels.load(std::memory_order_acquire); }
 
 private:
     struct Voice
@@ -154,7 +245,26 @@ private:
     std::atomic<bool> useRoundRobin{true};
     std::atomic<bool> offlineMode{false};
     std::atomic<bool> nonRealtime{false};
-    std::atomic<bool> isKitLoading{false};
+
+    // Kit requests: changed under readyMutex (so waiters can't miss the end), read lock-free.
+    mutable std::mutex readyMutex;
+    mutable std::condition_variable readyChanged;
+    std::atomic<int> pendingKitRequests{0};
+    std::atomic<uint64_t> kitRequestSerial{0};      // requests begun
+    std::atomic<uint64_t> kitReadyGeneration{0};
+    std::atomic<uint64_t> kitWaitTimeouts{0};
+    std::atomic<uint64_t> kitWaitGaveUpSerial{~uint64_t{0}};   // render thread: serial of the last give-up
+    std::atomic<int> kitWaitTimeoutMs{KIT_WAIT_TIMEOUT_MS};
+    void endKitRequest() noexcept;
+    void waitForKitInBlock();   // BlockScope, non-realtime
+
+    std::atomic<uint64_t> droppedControlCalls{0};
+    mutable std::atomic<int> activeVoiceCount{0};   // published by the render and by triggerNote
+    std::atomic<int> requiredChannels{2};           // written under voiceLock as layers publish
+
+    // Render thread only: the deadline of the current BlockScope's disk waits.
+    std::atomic<bool> blockDeadlineSet{false};
+    std::atomic<juce::uint32> blockDeadlineMs{0};
 
     std::array<int, MAX_CHOKE_GROUPS> chokeGroupLastVoice;
 
@@ -201,7 +311,7 @@ private:
 
     double sampleRate{44100.0};   // written under loadMutex and voiceLock
     int blockSize{512};
-    double preloadRate{0.0};      // voiceLock: the rate the published preloads are at
+    std::atomic<double> preloadRate{0.0};   // written under voiceLock: the rate the published preloads are at
 
     // Gain scratch for SampleVoice rendering (SampleVoice::RENDER_CHUNK floats). One is
     // enough: rendering is serialised by voiceLock.
@@ -216,18 +326,33 @@ private:
     void stopBackgroundLoad();
 
     /** Loader thread body: read and convert the preloads to targetRate, install the
-     *  stream pool and converters, publish the layers. A rebuild (rate change) keeps the
-     *  kit silent until every layer is published, and drops a layer it can't convert. */
-    void loadSamples(bool offline, double targetRate, bool rebuild);
+     *  stream pool and converters, publish the layers, then end `request`. A first load
+     *  stages every layer, then publishes them once the pool and converters are in. A
+     *  rebuild (rate change) replaces each layer's preload as soon as it is converted (the
+     *  kit is silent: preloadRate is 0), so only one layer is ever held twice, and makes
+     *  the kit playable once every layer is at the new rate. A layer it can't read is
+     *  dropped. */
+    void loadSamples(bool offline, double targetRate, bool rebuild, KitRequest request);
     /** Installs a stream pool for `numChannels` ring channels and the converters (kit-load
      *  thread). `playableRate` becomes the preload rate (0: not playable yet). */
     void installStreaming(int numChannels, std::unique_ptr<const ConverterBank> converters,
                           double playableRate);
-    /** Waits until the disk workers can no longer touch `kit` or the converted cache, then
-     *  destroys the kit and empties the cache. Caller has unpublished the cache. */
-    void retireKit(std::unique_ptr<DrumKit> kit);
+    /** Swaps in `kit` (null: none) with the disk workers idle: silences every voice,
+     *  empties the converted cache and the open files, and returns the old kit, which
+     *  nothing references any more. */
+    std::unique_ptr<DrumKit> swapKit(std::unique_ptr<DrumKit> kit);
+
+    /** voiceLock for a control thread: false (nothing locked) when a non-realtime render
+     *  holding it waits for the disk, or after CONTROL_LOCK_TIMEOUT_MS. */
+    bool lockForControl() const noexcept;
+    /** The disk-wait deadline for a render call: the BlockScope's, or now + the timeout. */
+    juce::uint32 renderDeadline() const noexcept;
 
     // voiceLock held:
+    void triggerNoteLocked(int midiNote, float velocity, int sampleOffset);
+    void releaseNoteLocked(int midiNote);
+    int countActiveVoices() const noexcept;
+    int scanRequiredChannels() const noexcept;
     void silenceVoice(Voice& voice);
     void silenceAllVoices(bool onlyStreaming = false);
     int findFreeVoice() const;
