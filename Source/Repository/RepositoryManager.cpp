@@ -107,6 +107,72 @@ struct ScopedCleanup
     }
 };
 
+/** Tags of the installs running in this process, across every RepositoryManager
+    (one per open editor): sweepWorkDir() never touches their work files. */
+struct LiveInstalls
+{
+    std::mutex lock;
+    std::set<juce::String> tags;
+
+    static LiveInstalls& get() { static LiveInstalls l; return l; }
+};
+
+struct ScopedLiveTag
+{
+    const juce::String tag;
+    explicit ScopedLiveTag (const juce::String& t) : tag (t)
+    {
+        const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+        LiveInstalls::get().tags.insert (tag);
+    }
+    ~ScopedLiveTag()
+    {
+        const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+        LiveInstalls::get().tags.erase (tag);
+    }
+};
+
+/**
+ * Tidy the work folder after a crash or a failed swap. Its entries are
+ * <dir>-<tag>.zip (download), .new (staging) and .old (the install being
+ * replaced). An .old whose <dir> is missing is put back (its replacement never
+ * landed); one whose <dir> exists is deleted. A .zip or .new is deleted once
+ * untouched for an hour: a running install writes its files continuously, so
+ * an older one belongs to no install, while a younger one may be another
+ * process's (other hosts and the standalone app share the kits root). Entries
+ * of installs running in this process are never touched; unknown names neither.
+ */
+void sweepWorkDir (const juce::File& work, const juce::File& kitsRoot)
+{
+    const auto staleBefore = juce::Time::getCurrentTime() - juce::RelativeTime::hours (1.0);
+    for (const auto& f : work.findChildFiles (juce::File::findFilesAndDirectories, false))
+    {
+        const auto ext  = f.getFileExtension();
+        const auto stem = f.getFileNameWithoutExtension();
+        const auto tag  = stem.getLastCharacters (32);
+        if ((ext != ".zip" && ext != ".new" && ext != ".old") || stem.length() < 34 || stem[0] == '.'
+            || stem[stem.length() - 33] != '-' || ! tag.containsOnly ("0123456789abcdef"))
+            continue;
+        {
+            const std::lock_guard<std::mutex> l (LiveInstalls::get().lock);
+            if (LiveInstalls::get().tags.count (tag) > 0)
+                continue;
+        }
+        const auto finalDir = kitsRoot.getChildFile (stem.dropLastCharacters (33));
+        if (ext == ".old")
+        {
+            if (! finalDir.exists())
+                f.moveFileTo (finalDir);
+            else
+                f.deleteRecursively();
+        }
+        else if (f.getLastModificationTime() < staleBefore)
+        {
+            f.deleteRecursively();
+        }
+    }
+}
+
 const char* const kCancelledVerifying  = "Cancelled while verifying the download";
 const char* const kCancelledExtracting = "Cancelled while extracting the kit";
 
@@ -481,8 +547,10 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         return juce::Result::fail ("Cannot create " + work.getFullPathName());
 
     const auto tag = juce::Uuid().toString();
+    const ScopedLiveTag live (tag);   // outlives `cleanup`, so the tag is live until its files are gone
+    sweepWorkDir (work, kitsRoot_);
     ScopedCleanup cleanup { work.getChildFile (dirName + "-" + tag + ".zip"),
-                            work.getChildFile (dirName + "-" + tag) };
+                            work.getChildFile (dirName + "-" + tag + ".new") };
     const auto& archive = cleanup.archive;
     const auto& staging = cleanup.staging;
 
@@ -602,13 +670,19 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         return juce::Result::fail (kCancelledExtracting);
 
     const auto finalDir = kitsRoot_.getChildFile (dirName);
-    const auto previous = work.getChildFile (dirName + "-previous-" + tag);
+    const auto previous = work.getChildFile (dirName + "-" + tag + ".old");
     if (finalDir.exists() && ! finalDir.moveFileTo (previous))
         return juce::Result::fail ("Cannot replace the existing install at " + finalDir.getFullPathName());
     if (! staging.moveFileTo (finalDir))
     {
+        // Put the previous install back, retrying for a while in case a virus
+        // scanner or indexer holds it; failing that, the next sweep restores it.
+        for (int attempt = 0; previous.exists() && ! previous.moveFileTo (finalDir) && attempt < 10; ++attempt)
+            juce::Thread::sleep (100);
         if (previous.exists())
-            previous.moveFileTo (finalDir);
+            return juce::Result::fail ("Cannot move the kit into " + finalDir.getFullPathName()
+                                       + ", nor put the previous install back; it is kept at "
+                                       + previous.getFullPathName() + " and restored by the next download");
         return juce::Result::fail ("Cannot move the kit into " + finalDir.getFullPathName());
     }
     previous.deleteRecursively();

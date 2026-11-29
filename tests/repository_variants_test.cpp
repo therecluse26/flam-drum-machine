@@ -602,6 +602,97 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
     CHECK (partial.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
 }
 
+TEST_CASE ("an install sweeps stale work files, puts stranded installs back, keeps live ones", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    const auto partial = tmp.kits().getChildFile (".partial");
+    partial.createDirectory();
+    const auto tag = [] { return juce::Uuid().toString(); };
+    const auto twoHoursAgo = juce::Time::getCurrentTime() - juce::RelativeTime::hours (2.0);
+
+    // A live install in this process, paused mid-download (after its own sweep),
+    // whose download is then made to look stale.
+    auto liveZip = makeKitZip (tmp.assets(), "Live", "Live", "44100");
+    KitIndexEntry liveEntry;
+    liveEntry.id = "live";
+    KitVariant liveV = makeVariant (44100, "full", true);
+    liveV.downloadUrl    = fileUrl (liveZip);
+    liveV.sizeBytes      = liveZip.getSize();
+    liveV.checksumSha256 = sha256Of (liveZip);
+    juce::WaitableEvent paused, resume;
+    std::atomic<bool> liveCancel { false };
+    juce::File liveYaml;
+    auto liveResult = juce::Result::ok();
+    std::thread liveJob ([&]
+    {
+        bool first = true;
+        liveResult = mgr.installVariant (liveEntry, liveV,
+                                         [&] (float)
+                                         {
+                                             if (! std::exchange (first, false))
+                                                 return;
+                                             paused.signal();
+                                             resume.wait (10000);
+                                         },
+                                         liveCancel, liveYaml);
+    });
+    REQUIRE (paused.wait (10000));
+    auto liveFiles = partial.findChildFiles (juce::File::findFiles, false, "live@44100-full-*.zip");
+    REQUIRE (liveFiles.size() == 1);
+    REQUIRE (liveFiles[0].setLastModificationTime (twoHoursAgo));
+
+    // A swap that died between its two moves: the old install sits in .partial
+    // and its directory is gone, so the sweep must put it back.
+    auto stranded = partial.getChildFile ("gone@44100-full-" + tag() + ".old");
+    REQUIRE (stranded.getChildFile ("Kit/flamkit.yaml").create().wasOk());
+    // The same, but the new install landed: the old copy is just garbage.
+    auto superseded = partial.getChildFile ("kept@44100-full-" + tag() + ".old");
+    REQUIRE (superseded.getChildFile ("Kit/flamkit.yaml").create().wasOk());
+    REQUIRE (tmp.kits().getChildFile ("kept@44100-full/Kit/flamkit.yaml").create().wasOk());
+    // Leftovers of a crashed install, untouched for two hours.
+    auto staleZip = partial.getChildFile ("x@48000-full-" + tag() + ".zip");
+    REQUIRE (staleZip.replaceWithText ("zip"));
+    REQUIRE (staleZip.setLastModificationTime (twoHoursAgo));
+    auto staleStaging = partial.getChildFile ("x@48000-full-" + tag() + ".new");
+    REQUIRE (staleStaging.getChildFile ("Kit/a.wav").create().wasOk());
+    const bool stagingAged = staleStaging.setLastModificationTime (twoHoursAgo);   // not possible on Windows
+    // Recent work may be another process's install; unknown names are not ours.
+    auto recentZip = partial.getChildFile ("y@48000-full-" + tag() + ".zip");
+    REQUIRE (recentZip.replaceWithText ("zip"));
+    auto unknown = partial.getChildFile ("notes.txt");
+    REQUIRE (unknown.replaceWithText ("keep"));
+
+    // Any install sweeps first.
+    auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
+    KitIndexEntry entry;
+    entry.id = "k";
+    KitVariant v = makeVariant (44100, "full", true);
+    v.downloadUrl    = fileUrl (zip);
+    v.checksumSha256 = sha256Of (zip);
+    juce::File yaml;
+    auto r = install (mgr, entry, v, yaml);
+    INFO (r.getErrorMessage());
+    CHECK (r.wasOk());
+
+    CHECK (liveFiles[0].existsAsFile());                      // checked before the live job resumes
+    resume.signal();
+    liveJob.join();
+    INFO (liveResult.getErrorMessage());
+    CHECK (liveResult.wasOk());                               // its download was left alone
+
+    CHECK_FALSE (stranded.exists());
+    CHECK (tmp.kits().getChildFile ("gone@44100-full/Kit/flamkit.yaml").existsAsFile());
+    CHECK_FALSE (superseded.exists());
+    CHECK (tmp.kits().getChildFile ("kept@44100-full/Kit/flamkit.yaml").existsAsFile());
+    CHECK_FALSE (staleZip.exists());
+    if (stagingAged)
+        CHECK_FALSE (staleStaging.exists());
+    CHECK (recentZip.existsAsFile());
+    CHECK (unknown.existsAsFile());
+}
+
 TEST_CASE ("a pre-variant install still counts as installed", "[repository][install]")
 {
     ScopedMessageManager mm;
