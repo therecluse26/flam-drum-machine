@@ -120,7 +120,7 @@ jobs:
 # ============================================================================
   macos:
     name: "macOS Universal (arm64+x86_64)"
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout
@@ -138,7 +138,7 @@ jobs:
           path: build/_pluginval_bin
           key: pluginval-macos-${{ env.PLUGINVAL_VERSION }}
 
-      # Ninja is pre-installed on macos-14 runners.
+      # Ninja is pre-installed on macos-15 runners.
       - name: Configure (Universal Release)
         run: |
           cmake -B build -S . -G Ninja \
