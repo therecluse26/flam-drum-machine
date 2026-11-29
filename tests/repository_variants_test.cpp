@@ -10,7 +10,6 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 
-#include <chrono>
 #include <thread>
 
 using namespace flam;
@@ -69,8 +68,10 @@ KitVariant makeVariant (int rate, const char* depth, bool native)
 /** A temporary kits root plus a staging area for test archives. */
 struct TempRoot
 {
+    // A UUID, not getNonexistentChildFile(): ctest -j runs each test case in its
+    // own process, and two of them could pick the same "nonexistent" name.
     juce::File dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                         .getNonexistentChildFile ("flam-repo-test", "");
+                         .getChildFile ("flam-repo-test-" + juce::Uuid().toString());
     TempRoot()  { dir.createDirectory(); }
     ~TempRoot() { dir.deleteRecursively(); }
     juce::File kits() const  { return dir.getChildFile ("kits"); }
@@ -87,13 +88,12 @@ juce::File makeKitZip (const juce::File& assets, const juce::String& name, const
     auto yaml = src.getChildFile ("flamkit.yaml");
     yaml.replaceWithText ("name: \"Test Kit\"\nsampleRate: " + marker + "\npieces: []\n");
     auto wav = src.getChildFile ("a.wav");
-    juce::MemoryBlock noise;
+    // Sized up front: MemoryBlock::append() reallocates per call, which is
+    // quadratic (minutes) under a sanitizer's allocator.
+    juce::MemoryBlock noise (300000);   // big enough that a 3-way split has real parts
     juce::Random rng (42);
-    for (int i = 0; i < 300000; ++i)   // big enough that a 3-way split has real parts
-    {
-        const auto b = (uint8_t) rng.nextInt (256);
-        noise.append (&b, 1);
-    }
+    for (size_t i = 0; i < noise.getSize(); ++i)
+        noise[i] = (char) rng.nextInt (256);
     wav.replaceWithData (noise.getData(), noise.getSize());
 
     juce::ZipFile::Builder builder;
@@ -610,25 +610,33 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
     ScopedMessageManager mm;
     TempRoot tmp;
     RepositoryManager mgr (tmp.kits());
-    auto zip = makeBigKitZip (tmp.assets(), 16);              // 64 MB
 
     KitIndexEntry entry;
     entry.id = "big";
     KitVariant v = makeVariant (44100, "full", true);
-    v.downloadUrl    = fileUrl (zip);
-    v.sizeBytes      = zip.getSize();
-    v.checksumSha256 = sha256Of (zip);
+    const auto publish = [&] (const juce::File& zip)
+    {
+        v.downloadUrl    = fileUrl (zip);
+        v.sizeBytes      = zip.getSize();
+        v.checksumSha256 = sha256Of (zip);
+    };
 
     const auto partial = tmp.kits().getChildFile (".partial");
     const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
     std::atomic<bool> cancel { false };
-    std::atomic<double> cancelledAt { 0.0 };
     juce::File yaml;
     auto r = juce::Result::ok();
 
     SECTION ("during verification")
     {
-        // The last downloaded chunk sets cancel, so verifying is the step that must notice it.
+        // The last downloaded chunk sets cancel, so verifying is the step that must
+        // notice it: stopping must take far less than hashing the whole archive,
+        // timed here on this machine as it is (sanitizers, load).
+        const auto zip = makeBigKitZip (tmp.assets(), 4);    // 16 MB
+        const auto hashStart = now();
+        publish (zip);
+        const auto hashMs = now() - hashStart;
+        double cancelledAt = 0.0;
         r = mgr.installVariant (entry, v,
                                 [&] (float p)
                                 {
@@ -636,31 +644,29 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
                                         cancelledAt = now();
                                 },
                                 cancel, yaml);
+        const auto stopMs = now() - cancelledAt;
         CHECK (r.getErrorMessage() == "Cancelled while verifying the download");
+        REQUIRE (cancelledAt > 0.0);
+        INFO ("stopped in " << stopMs << " ms; a full hash takes " << hashMs << " ms");
+        CHECK (stopMs < hashMs / 2);
     }
     SECTION ("during extraction")
     {
-        // Cancel as soon as the first sample lands in the staging folder.
-        std::thread watcher ([&]
+        // Cancel when the first sample has been written (a hook, so no race with a
+        // watcher): the install must stop at the next entry, not after the last.
+        publish (makeBigKitZip (tmp.assets(), 4, 256 << 10));
+        int samples = 0;
+        mgr.onFileExtracted = [&] (const juce::File& f)
         {
-            while (! cancel.load())
-            {
-                for (const auto& d : partial.findChildFiles (juce::File::findDirectories, false))
-                    if (! d.findChildFiles (juce::File::findFiles, true, "*.wav").isEmpty() && ! cancel.exchange (true))
-                        cancelledAt = now();
-                std::this_thread::sleep_for (std::chrono::milliseconds (1));
-            }
-        });
+            if (f.hasFileExtension ("wav") && ++samples == 1)
+                cancel = true;
+        };
         r = mgr.installVariant (entry, v, nullptr, cancel, yaml);
-        cancel = true;                                         // stops the watcher if the install won the race
-        watcher.join();
         CHECK (r.getErrorMessage() == "Cancelled while extracting the kit");
+        CHECK (samples == 1);
     }
 
-    const auto returnedAt = now();
     CHECK (r.failed());
-    CHECK (cancelledAt.load() > 0.0);
-    CHECK (returnedAt - cancelledAt.load() < 500.0);         // ms; well under verifying + extracting 64 MB
     CHECK_FALSE (tmp.kits().getChildFile ("big@44100-full").exists());
     CHECK (partial.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
 }
@@ -670,13 +676,16 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     ScopedMessageManager mm;
     TempRoot tmp;
     RepositoryManager mgr (tmp.kits());
+    RepositoryManager otherEditor (tmp.kits());              // a second editor in the same process
     const auto partial = tmp.kits().getChildFile (".partial");
     partial.createDirectory();
     const auto tag = [] { return juce::Uuid().toString(); };
     const auto twoHoursAgo = juce::Time::getCurrentTime() - juce::RelativeTime::hours (2.0);
 
     // A live install in this process, paused mid-download (after its own sweep),
-    // whose download is then made to look stale.
+    // whose download is then made to look stale. Only the test resumes it: if it
+    // could resume itself (a timeout) it would finish and delete its own download,
+    // and the check below would depend on how fast this machine runs the rest.
     auto liveZip = makeKitZip (tmp.assets(), "Live", "Live", "44100");
     KitIndexEntry liveEntry;
     liveEntry.id = "live";
@@ -685,7 +694,7 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     liveV.sizeBytes      = liveZip.getSize();
     liveV.checksumSha256 = sha256Of (liveZip);
     juce::WaitableEvent paused, resume;
-    std::atomic<bool> liveCancel { false };
+    std::atomic<bool> liveCancel { false }, livePaused { false };
     juce::File liveYaml;
     auto liveResult = juce::Result::ok();
     std::thread liveJob ([&]
@@ -696,12 +705,22 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
                                          {
                                              if (! std::exchange (first, false))
                                                  return;
+                                             livePaused = true;
                                              paused.signal();
-                                             resume.wait (10000);
+                                             resume.wait();
                                          },
                                          liveCancel, liveYaml);
+        paused.signal();                                       // wakes the test if it never paused
     });
-    REQUIRE (paused.wait (10000));
+    const auto finishLiveJob = [&]
+    {
+        resume.signal();
+        if (liveJob.joinable())
+            liveJob.join();
+    };
+    const juce::ScopeGuard finishOnExit { [&] { finishLiveJob(); } };   // also when a REQUIRE throws
+    paused.wait();
+    REQUIRE (livePaused.load());
     auto liveFiles = partial.findChildFiles (juce::File::findFiles, false, "live@44100-full-*.zip");
     REQUIRE (liveFiles.size() == 1);
     REQUIRE (liveFiles[0].setLastModificationTime (twoHoursAgo));
@@ -727,7 +746,8 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     auto unknown = partial.getChildFile ("notes.txt");
     REQUIRE (unknown.replaceWithText ("keep"));
 
-    // Any install sweeps first.
+    // Any install sweeps first; this one runs in the other editor, whose sweep
+    // must know the first editor's install is live.
     auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
     KitIndexEntry entry;
     entry.id = "k";
@@ -735,13 +755,12 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     v.downloadUrl    = fileUrl (zip);
     v.checksumSha256 = sha256Of (zip);
     juce::File yaml;
-    auto r = install (mgr, entry, v, yaml);
+    auto r = install (otherEditor, entry, v, yaml);
     INFO (r.getErrorMessage());
     CHECK (r.wasOk());
 
-    CHECK (liveFiles[0].existsAsFile());                      // checked before the live job resumes
-    resume.signal();
-    liveJob.join();
+    CHECK (liveFiles[0].existsAsFile());                      // the live job is still paused here
+    finishLiveJob();
     INFO (liveResult.getErrorMessage());
     CHECK (liveResult.wasOk());                               // its download was left alone
 
@@ -760,11 +779,12 @@ TEST_CASE ("ids differing only in case cannot download into one directory at onc
 {
     ScopedMessageManager mm;
     TempRoot tmp;
+    juce::WaitableEvent release (true);                       // outlives mgr, which waits for its jobs
     RepositoryManager mgr (tmp.kits());
     RecordingListener events;
     mgr.addListener (&events);
 
-    auto zip = makeBigKitZip (tmp.assets(), 16);              // slow enough to still be running
+    auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
     const auto sha = sha256Of (zip);
     const auto indexFor = [&] (const juce::String& id)
     {
@@ -773,10 +793,14 @@ TEST_CASE ("ids differing only in case cannot download into one directory at onc
             + R"(", "sizeBytes": )" + juce::String (zip.getSize()) + R"(, "checksumSha256": ")" + sha + R"(" } ] } ] })";
     };
 
+    // The first download waits at its first extracted file until both are
+    // requested, so it is still running whatever this machine's speed.
+    mgr.onFileExtracted = [&] (const juce::File&) { release.wait(); };
     mgr.setIndexFromJson (indexFor ("Kit"), "r");
     mgr.downloadKit ("Kit", 44100.0);
     mgr.setIndexFromJson (indexFor ("kit"), "r");            // a later index changed the id's case
     mgr.downloadKit ("kit", 44100.0);
+    release.signal();                                         // manual reset: every later file passes too
     events.pump ([&] { return events.completed.size() + events.failed.size() >= 2; }, 60000);
     mgr.removeListener (&events);
 
