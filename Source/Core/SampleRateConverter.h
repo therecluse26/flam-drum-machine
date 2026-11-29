@@ -59,7 +59,11 @@ enum class ConversionQuality
 class SampleRateConverter
 {
 public:
-    static constexpr int MAX_TAPS = 1024;
+    // The kernel length grows with source / target (about 168 taps per unit for the best
+    // tier): 4096 meets the design attenuation up to about 24:1 (e.g. 768 -> 32 kHz).
+    // A steeper ratio keeps its band edges and gets what 4096 taps reach
+    // (getAchievedAttenuationDb), still about 86 dB at 768 -> 22.05 kHz.
+    static constexpr int MAX_TAPS = 4096;
     static constexpr juce::int64 MAX_EXACT_PHASES = 1024;
 
     SampleRateConverter(double sourceRate, double targetRate, ConversionQuality quality);
@@ -74,7 +78,11 @@ public:
      *  rejected, both in Hz. */
     double getPassbandHz() const noexcept { return passbandHz; }
     double getStopbandHz() const noexcept { return stopbandHz; }
+    /** The tier's stopband attenuation target, dB. */
     double getDesignAttenuationDb() const noexcept { return attenuationDb; }
+    /** The stopband attenuation this kernel is designed for: the tier's target, or less
+     *  when the ratio needs more than MAX_TAPS taps. */
+    double getAchievedAttenuationDb() const noexcept { return achievedAttenuationDb; }
 
     /** Source frames [start, end) that target frames [targetStart, targetStart + count)
      *  read. Frames outside the sample must be supplied as zeros. */
@@ -96,7 +104,7 @@ private:
     juce::int64 positionStep{0};    // M / L
     juce::int64 phaseStep{0};       // M % L
     std::vector<float> table;       // rows x numTaps
-    double passbandHz{0}, stopbandHz{0}, attenuationDb{0};
+    double passbandHz{0}, stopbandHz{0}, attenuationDb{0}, achievedAttenuationDb{0};
 };
 
 /** Both tiers for one source rate at the host rate. */

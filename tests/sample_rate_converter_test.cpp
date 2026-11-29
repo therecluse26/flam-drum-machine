@@ -354,6 +354,30 @@ TEST_CASE("Converter quality: realtime tier", "[resampler][quality]")
         checkQuality(rates, ConversionQuality::realtime);
 }
 
+TEST_CASE("Extreme ratios: full design up to 384 kHz, a stated attenuation beyond MAX_TAPS", "[resampler][quality]")
+{
+    // 384 -> 44.1 kHz needs about 1464 best-tier taps: inside MAX_TAPS, so the design holds.
+    const SampleRateConverter c384(384000.0, 44100.0, ConversionQuality::best);
+    INFO("384 -> 44.1 kHz: " << c384.getNumTaps() << " taps");
+    CHECK(c384.getNumTaps() >= 1464);
+    CHECK(c384.getNumTaps() <= SampleRateConverter::MAX_TAPS);
+    CHECK(c384.getAchievedAttenuationDb() == c384.getDesignAttenuationDb());
+    checkQuality({ 384000.0, 44100.0 }, ConversionQuality::best);
+
+    // 768 -> 22.05 kHz would need about 5850: clamped, and the window is redesigned for
+    // the attenuation MAX_TAPS can reach, which the stopband then meets.
+    const SampleRateConverter c768(768000.0, 22050.0, ConversionQuality::best);
+    REQUIRE(c768.getNumTaps() == SampleRateConverter::MAX_TAPS);
+    const double achieved = c768.getAchievedAttenuationDb();
+    CHECK(achieved < c768.getDesignAttenuationDb());
+    CHECK(achieved > 80.0);
+    const Convert convert = [&](const std::vector<Tone>& tones) { return convertTones(c768, 768000.0, tones); };
+    const double stop = stopbandRejection(convert, 768000.0, 22050.0, c768.getStopbandHz(), 11025.0);
+    INFO("768 -> 22.05 kHz: achieved " << achieved << " dB (design " << c768.getDesignAttenuationDb()
+                                       << " dB), stopband rejection " << stop << " dB");
+    CHECK(stop >= achieved - 3.0);
+}
+
 TEST_CASE("Conversion is identical however it is chunked", "[resampler]")
 {
     for (const auto& rates : QUALITY_RATES)

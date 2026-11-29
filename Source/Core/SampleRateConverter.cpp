@@ -149,8 +149,17 @@ SampleRateConverter::SampleRateConverter(double sourceRate, double targetRate, C
     numTaps = juce::jlimit(16, MAX_TAPS, (estimate + 7) & ~7);
     half = numTaps / 2;
 
+    // Too steep for MAX_TAPS: keep the band edges (a wider transition would alias into
+    // the band) and shape the window for the attenuation this length can reach.
+    achievedAttenuationDb = estimate > numTaps
+        ? juce::jmin(attenuationDb, 7.95 + 14.357 * transition * static_cast<double>(numTaps - 1))
+        : attenuationDb;
+
     const double cutoff = (passbandHz + stopbandHz) / sourceRate;   // 2 fc / source rate
-    const double beta = 0.1102 * (attenuationDb - 8.7);
+    const double a = achievedAttenuationDb;
+    const double beta = a > 50.0 ? 0.1102 * (a - 8.7)
+                      : a > 21.0 ? 0.5842 * std::pow(a - 21.0, 0.4) + 0.07886 * (a - 21.0)
+                                 : 0.0;
     const double i0Beta = besselI0(beta);
 
     exactPhases = ratio.targetFrames <= MAX_EXACT_PHASES;
