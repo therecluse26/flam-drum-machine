@@ -11,6 +11,11 @@
 
 namespace flam {
 
+// The flamkit.yaml schema version (top-level `formatVersion`). FlamKitLoader reads
+// files of this version and older, and saveKit() always writes this version.
+// See FeatureSpecs/FlamKitFormat.md for when it is bumped.
+inline constexpr int FLAMKIT_FORMAT_VERSION = 1;
+
 struct SampleLayer
 {
     juce::File sampleFile;
@@ -59,6 +64,9 @@ struct DrumPiece
 
 struct DrumKit
 {
+    // Schema version the kit file declared (1 when the key is absent).
+    int formatVersion{FLAMKIT_FORMAT_VERSION};
+
     juce::String name;
     juce::String author;
     juce::String version;
@@ -101,18 +109,30 @@ public:
     FlamKitLoader();
     ~FlamKitLoader();
     
+    // Sample and cover paths in the returned kit are absolute.
     std::unique_ptr<DrumKit> loadKit(const juce::File& kitFile);
+
+    // Writes `formatVersion: FLAMKIT_FORMAT_VERSION`. Each sample/cover file inside
+    // kitFile's directory tree is written relative to it with '/' separators, so the
+    // kit folder can be moved or shared. A file outside that tree is written as an
+    // absolute path (the kit still loads on this machine but breaks if moved) and
+    // is listed in getNonPortablePaths().
     bool saveKit(const DrumKit& kit, const juce::File& kitFile);
-    
+
     juce::String getLastError() const { return lastError; }
-    
+
+    // Files the last saveKit() call had to write as absolute paths.
+    const juce::Array<juce::File>& getNonPortablePaths() const { return nonPortablePaths; }
+
 private:
     juce::String lastError;
-    
+    juce::Array<juce::File> nonPortablePaths;
+
     std::unique_ptr<DrumKit> parseYamlKit(const juce::String& content, const juce::File& kitFile);
 
-    juce::String serializeKitToYaml(const DrumKit& kit);
-    
+    juce::String serializeKitToYaml(const DrumKit& kit, const juce::File& kitFile);
+    juce::String pathForKitFile(const juce::File& file, const juce::File& kitDirectory);
+
     bool validateKit(const DrumKit& kit);
     juce::File resolveRelativePath(const juce::File& kitFile, const juce::String& relativePath);
     

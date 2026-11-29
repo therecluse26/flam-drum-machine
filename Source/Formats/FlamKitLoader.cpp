@@ -4,6 +4,9 @@
 
 #include "FlamKitLoader.h"
 
+#include <locale>
+#include <sstream>
+
 #ifdef FLAM_YAML_SUPPORT
 #include <yaml-cpp/yaml.h>
 #endif
@@ -16,6 +19,8 @@ FlamKitLoader::~FlamKitLoader() = default;
 
 std::unique_ptr<DrumKit> FlamKitLoader::loadKit(const juce::File& kitFile)
 {
+    lastError.clear();
+
     if (!kitFile.existsAsFile())
     {
         lastError = "Kit file does not exist: " + kitFile.getFullPathName();
@@ -50,7 +55,9 @@ std::unique_ptr<DrumKit> FlamKitLoader::loadKit(const juce::File& kitFile)
 
     if (!kit)
     {
-        lastError = "Failed to parse kit file";
+        // Keep the parser's specific message (e.g. an unsupported formatVersion).
+        if (lastError.isEmpty())
+            lastError = "Failed to parse kit file";
         return nullptr;
     }
 
@@ -68,19 +75,21 @@ std::unique_ptr<DrumKit> FlamKitLoader::loadKit(const juce::File& kitFile)
 
 bool FlamKitLoader::saveKit(const DrumKit& kit, const juce::File& kitFile)
 {
+    nonPortablePaths.clear();
+
     if (!validateKit(kit))
     {
-        lastError = "Invalid kit data";
+        lastError = "Invalid kit data: " + lastError;
         return false;
     }
-    
+
     juce::String content;
 
     auto extension = kitFile.getFileExtension().toLowerCase();
     if (extension == ".yaml" || extension == ".yml")
     {
 #ifdef FLAM_YAML_SUPPORT
-        content = serializeKitToYaml(kit);
+        content = serializeKitToYaml(kit, kitFile);
 #else
         lastError = "YAML support not available. Build with yaml-cpp library to enable YAML serialization.\n"
                     "On NixOS: run 'nix-shell' before building to include yaml-cpp dependency.";
@@ -99,7 +108,9 @@ bool FlamKitLoader::saveKit(const DrumKit& kit, const juce::File& kitFile)
         return false;
     }
     
-    if (!kitFile.replaceWithText(content))
+    // UTF-8 with '\n' line endings on every OS (JUCE defaults to "\r\n"), so a kit
+    // diffs cleanly in version control whichever machine exported it.
+    if (!kitFile.replaceWithText(content, false, false, "\n"))
     {
         lastError = "Failed to write kit file: " + kitFile.getFullPathName();
         return false;
@@ -117,6 +128,37 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
     {
         YAML::Node root = YAML::Load(content.toStdString());
 
+        if (!root.IsMap())
+        {
+            lastError = kitFile.getFileName() + " is not a kit definition: expected keys such as name and pieces";
+            return nullptr;
+        }
+
+        // Check the version before reading anything else: a newer schema may use
+        // keys this parser would misread. Kits written before the field existed are v1.
+        kit->formatVersion = 1;
+        if (const auto versionNode = root["formatVersion"])
+        {
+            int version = 0;
+            if (!versionNode.IsScalar() || !YAML::convert<int>::decode(versionNode, version) || version < 1)
+            {
+                const juce::String shown = versionNode.IsScalar() ? juce::String(versionNode.Scalar()) : juce::String("(not a number)");
+                lastError = kitFile.getFileName() + " has an invalid formatVersion " + shown
+                          + ": it must be a whole number, 1 or higher";
+                return nullptr;
+            }
+
+            if (version > FLAMKIT_FORMAT_VERSION)
+            {
+                lastError = kitFile.getFileName() + " uses kit format version " + juce::String(version)
+                          + ", but this version of FlamKit reads kit format version "
+                          + juce::String(FLAMKIT_FORMAT_VERSION) + " and older. Update FlamKit to load this kit.";
+                return nullptr;
+            }
+
+            kit->formatVersion = version;
+        }
+
         // Parse root level fields
         if (root["name"])
             kit->name = root["name"].as<std::string>();
@@ -127,7 +169,11 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
         if (root["description"])
             kit->description = root["description"].as<std::string>();
         if (root["coverImage"])
-            kit->coverImageFile = resolveRelativePath(kitFile, juce::String(root["coverImage"].as<std::string>()));
+        {
+            const juce::String coverPath(root["coverImage"].as<std::string>());
+            if (coverPath.isNotEmpty())
+                kit->coverImageFile = resolveRelativePath(kitFile, coverPath);
+        }
         if (root["tags"] && root["tags"].IsSequence())
         {
             for (const auto& tagNode : root["tags"])
@@ -250,24 +296,69 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
 
 namespace {
     // Quote a scalar so the YAML parser reads it back verbatim. We always
-    // double-quote and escape backslashes/quotes; this is safe for arbitrary
-    // strings (names, descriptions, file paths with spaces, etc.).
+    // double-quote and escape backslashes, quotes and line breaks; this is safe
+    // for arbitrary strings (names, multi-line descriptions, paths with spaces).
     juce::String yamlQuote(const juce::String& s)
     {
         juce::String out = s;
-        out = out.replace("\\", "\\\\").replace("\"", "\\\"");
+        out = out.replace("\\", "\\\\").replace("\"", "\\\"")
+                 .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
         return "\"" + out + "\"";
+    }
+
+    // Shortest decimal (6-9 significant digits) that reads back as the same float.
+    // juce::String(float) keeps only 6, which silently changes values on a round trip.
+    // The classic locale keeps '.' as the decimal point whatever locale the host set.
+    juce::String yamlFloat(float value)
+    {
+        std::string text;
+        for (int digits = 6; digits <= 9; ++digits)
+        {
+            std::ostringstream out;
+            out.imbue(std::locale::classic());
+            out.precision(digits);
+            out << value;
+            text = out.str();
+
+            std::istringstream in(text);
+            in.imbue(std::locale::classic());
+            float parsed = 0.0f;
+            if (in >> parsed && juce::exactlyEqual(parsed, value))
+                break;
+        }
+        return juce::String(text);
     }
 }
 
-juce::String FlamKitLoader::serializeKitToYaml(const DrumKit& kit)
+juce::String FlamKitLoader::pathForKitFile(const juce::File& file, const juce::File& kitDirectory)
+{
+    if (file == juce::File())
+        return {};
+
+    // Inside the kit folder: relative, '/'-separated, so the folder can move between machines and OSes.
+    if (file.isAChildOf(kitDirectory))
+        return file.getRelativePathFrom(kitDirectory).replaceCharacter('\\', '/');
+
+    // Outside it: a relative "../" path would break as soon as the kit folder is moved or
+    // zipped on its own, so keep the file loadable where it is and report it to the caller.
+    nonPortablePaths.add(file);
+    return file.getFullPathName();
+}
+
+juce::String FlamKitLoader::serializeKitToYaml(const DrumKit& kit, const juce::File& kitFile)
 {
     // Full YAML serialization matching the schema parseYamlKit() reads back.
+    const juce::File kitDirectory = kitFile.getParentDirectory();
+
     juce::String yaml;
+    yaml << "formatVersion: " << juce::String(FLAMKIT_FORMAT_VERSION) << "\n";
     yaml << "name: " << yamlQuote(kit.name) << "\n";
     yaml << "author: " << yamlQuote(kit.author) << "\n";
     yaml << "version: " << yamlQuote(kit.version) << "\n";
     yaml << "description: " << yamlQuote(kit.description) << "\n";
+
+    if (kit.coverImageFile != juce::File())
+        yaml << "coverImage: " << yamlQuote(pathForKitFile(kit.coverImageFile, kitDirectory)) << "\n";
 
     if (!kit.tags.empty())
     {
@@ -284,10 +375,10 @@ juce::String FlamKitLoader::serializeKitToYaml(const DrumKit& kit)
     }
 
     yaml << "settings:\n";
-    yaml << "  masterGain: " << juce::String(kit.settings.masterGain) << "\n";
+    yaml << "  masterGain: " << yamlFloat(kit.settings.masterGain) << "\n";
     yaml << "  maxPolyphony: " << juce::String(kit.settings.maxPolyphony) << "\n";
     yaml << "  useRoundRobin: " << (kit.settings.useRoundRobin ? "true" : "false") << "\n";
-    yaml << "  defaultHumanization: " << juce::String(kit.settings.defaultHumanization) << "\n";
+    yaml << "  defaultHumanization: " << yamlFloat(kit.settings.defaultHumanization) << "\n";
 
     yaml << "pieces:\n";
     for (const auto& piece : kit.pieces)
@@ -299,20 +390,18 @@ juce::String FlamKitLoader::serializeKitToYaml(const DrumKit& kit)
         {
             yaml << "      - name: " << yamlQuote(art.name) << "\n";
             yaml << "        chokeGroup: " << juce::String(art.chokeGroup) << "\n";
-            yaml << "        attackTime: " << juce::String(art.attackTime) << "\n";
-            yaml << "        holdTime: " << juce::String(art.holdTime) << "\n";
-            yaml << "        decayTime: " << juce::String(art.decayTime) << "\n";
-            yaml << "        sustainLevel: " << juce::String(art.sustainLevel) << "\n";
-            yaml << "        releaseTime: " << juce::String(art.releaseTime) << "\n";
+            yaml << "        attackTime: " << yamlFloat(art.attackTime) << "\n";
+            yaml << "        holdTime: " << yamlFloat(art.holdTime) << "\n";
+            yaml << "        decayTime: " << yamlFloat(art.decayTime) << "\n";
+            yaml << "        sustainLevel: " << yamlFloat(art.sustainLevel) << "\n";
+            yaml << "        releaseTime: " << yamlFloat(art.releaseTime) << "\n";
             yaml << "        layers:\n";
             for (const auto& layer : art.layers)
             {
-                // Sample paths are stored relative to the kit file's directory
-                // (see KitExporter); resolveRelativePath() re-anchors them on load.
-                yaml << "          - sampleFile: " << yamlQuote(layer.sampleFile.getFullPathName()) << "\n";
-                yaml << "            velocityMin: " << juce::String(layer.velocityMin) << "\n";
-                yaml << "            velocityMax: " << juce::String(layer.velocityMax) << "\n";
-                yaml << "            gain: " << juce::String(layer.gain) << "\n";
+                yaml << "          - sampleFile: " << yamlQuote(pathForKitFile(layer.sampleFile, kitDirectory)) << "\n";
+                yaml << "            velocityMin: " << yamlFloat(layer.velocityMin) << "\n";
+                yaml << "            velocityMax: " << yamlFloat(layer.velocityMax) << "\n";
+                yaml << "            gain: " << yamlFloat(layer.gain) << "\n";
                 yaml << "            roundRobinGroup: " << juce::String(layer.roundRobinGroup) << "\n";
             }
         }
@@ -358,12 +447,15 @@ bool FlamKitLoader::validateKit(const DrumKit& kit)
 
 juce::File FlamKitLoader::resolveRelativePath(const juce::File& kitFile, const juce::String& relativePath)
 {
+    // Absolute paths (older FlamForge exports) still load, on the machine that wrote them.
     if (juce::File::isAbsolutePath(relativePath))
     {
         return juce::File(relativePath);
     }
-    
-    return kitFile.getParentDirectory().getChildFile(relativePath);
+
+    // A kit may be authored on any OS, so '\' separates components just like '/'.
+    // getChildFile() converts '/' to the native separator on Windows.
+    return kitFile.getParentDirectory().getChildFile(relativePath.replaceCharacter('\\', '/'));
 }
 
 } // namespace flam
