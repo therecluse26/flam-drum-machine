@@ -1,6 +1,9 @@
 #include <juce_core/juce_core.h>
 #include "Formats/FlamKitLoader.h"
 
+#include <functional>
+#include <limits>
+
 namespace flam {
 
 // ============================================================================
@@ -99,6 +102,9 @@ public:
         testFormatVersionTooNewFails();
         testFormatVersionMalformedFails();
         testSaveRoundTripPreservesEveryField();
+        testNonFiniteValuesFailToLoad();
+        testNonFiniteValuesRefuseToSave();
+        testControlCharactersRoundTrip();
     }
 
 private:
@@ -478,6 +484,155 @@ private:
                 expect(got.gain == want.gain, "gain");
                 expectEquals(got.roundRobinGroup, want.roundRobinGroup);
             }
+        }
+
+        dir.deleteRecursively();
+    }
+
+    void testNonFiniteValuesFailToLoad()
+    {
+        beginTest("NaN / infinite numbers -> nullptr + error naming the key and line");
+
+        // yaml-cpp itself accepts these spellings as floats.
+        struct Case { const char* find; const char* replace; const char* key; int line; };
+        const Case cases[] = {
+            { "            gain: 1.0", "            gain: .nan", "gain", 19 },
+            { "            gain: 1.0", "            gain: -.Inf", "gain", 19 },
+            { "            velocityMax: 1.0000", "            velocityMax: .inf", "velocityMax", 18 },
+            { "  masterGain: 1.0", "  masterGain: .NaN", "masterGain", 6 },
+            { "        chokeGroup: -1\n", "        chokeGroup: -1\n        attackTime: +.inf\n", "attackTime", 16 },
+        };
+
+        for (const auto& c : cases)
+        {
+            const auto base = makeKitYaml();
+            expect(base.contains(c.find), juce::String("fixture lacks ") + c.find);
+            YamlFixture f(base.replace(c.find, c.replace));
+
+            FlamKitLoader loader;
+            auto kit = loader.loadKit(f.get());
+            const auto error = loader.getLastError();
+            expect(kit == nullptr, juce::String(c.replace) + " should not load");
+            expect(error.contains(juce::String(c.key) + " is "), error);
+            expect(error.contains("must be a finite number"), error);
+            expect(error.contains("line " + juce::String(c.line) + ":"), error);
+        }
+    }
+
+    void testNonFiniteValuesRefuseToSave()
+    {
+        beginTest("saveKit refuses NaN / infinite numbers, naming the field, and writes nothing");
+
+        const auto makeKit = []
+        {
+            DrumKit kit;
+            kit.name = "Kit";
+            DrumPiece piece;
+            piece.name = "Snare";
+            Articulation art;
+            art.name = "Center";
+            art.layers.resize(2);
+            piece.articulations.push_back(art);
+            kit.pieces.push_back(piece);
+            return kit;
+        };
+
+        auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getNonexistentChildFile("flamkit_nonfinite", "", false);
+        dir.createDirectory();
+        const auto kitFile = dir.getChildFile("flamkit.yaml");
+
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+
+        struct Case { std::function<void (DrumKit&)> spoil; juce::String field; };
+        const std::vector<Case> cases {
+            { [&] (DrumKit& k) { k.pieces[0].articulations[0].layers[1].gain = nan; },
+              "pieces[0].articulations[0].layers[1].gain (piece \"Snare\")" },
+            { [&] (DrumKit& k) { k.pieces[0].articulations[0].attackTime = inf; },
+              "pieces[0].articulations[0].attackTime (piece \"Snare\")" },
+            { [&] (DrumKit& k) { k.pieces[0].articulations[0].layers[0].velocityMin = -inf; },
+              "pieces[0].articulations[0].layers[0].velocityMin (piece \"Snare\")" },
+            { [&] (DrumKit& k) { k.settings.masterGain = nan; }, "settings.masterGain" },
+        };
+
+        for (const auto& c : cases)
+        {
+            auto kit = makeKit();
+            c.spoil(kit);
+
+            FlamKitLoader loader;
+            expect(!loader.saveKit(kit, kitFile), "saved a kit with a non-finite " + c.field);
+            expect(loader.getLastError().contains(c.field + " is not a finite number"), loader.getLastError());
+            expect(!kitFile.exists(), "nothing may be written");
+        }
+
+        // The same kit with finite values saves and reloads.
+        FlamKitLoader loader;
+        expect(loader.saveKit(makeKit(), kitFile), loader.getLastError());
+        expect(loader.loadKit(kitFile) != nullptr, loader.getLastError());
+
+        dir.deleteRecursively();
+    }
+
+    void testControlCharactersRoundTrip()
+    {
+        beginTest("Control and other non-printable characters in strings are escaped and round-trip");
+
+        // Every C0 control, DEL, the C1 range (NEL is a YAML line break), the Unicode line and
+        // paragraph separators and BOM, plus printable non-ASCII that must stay as it is.
+        juce::String awkward("a");
+        for (juce::juce_wchar c = 1; c < 0x20; ++c)
+            awkward << c;
+        for (juce::juce_wchar c : { 0x7f, 0x80, 0x85, 0x9f, 0x2028, 0x2029, 0xfeff, 0xe9, 0x2713, 0x1d11e })
+            awkward << c;
+        awkward << "\"\\z";
+
+        auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getNonexistentChildFile("flamkit_control_chars", "", false);
+        dir.createDirectory();
+        const auto kitFile = dir.getChildFile("flamkit.yaml");
+
+        DrumKit kit;
+        kit.name = "Kit " + awkward;
+        kit.description = awkward;
+        kit.tags = { awkward };
+        kit.channelNames = { awkward };
+        DrumPiece piece;
+        piece.name = awkward;
+        Articulation art;
+        art.name = awkward;
+        art.layers.resize(1);
+        piece.articulations.push_back(art);
+        kit.pieces.push_back(piece);
+
+        FlamKitLoader loader;
+        expect(loader.saveKit(kit, kitFile), loader.getLastError());
+
+        // Nothing but printable text and the '\n' line ends may appear raw in the file.
+        const auto text = kitFile.loadFileAsString();
+        int rawControls = 0;
+        for (auto p = text.getCharPointer(); !p.isEmpty();)
+        {
+            const auto c = p.getAndAdvance();
+            if (c != '\n' && (c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+                              || c == 0x2028 || c == 0x2029 || c == 0xfeff))
+                ++rawControls;
+        }
+        expectEquals(rawControls, 0);
+        expect(text.contains("\\u0001") && text.contains("\\u0085") && text.contains("\\u2028"), text);
+        expect(text.containsChar((juce::juce_wchar) 0x2713), "printable non-ASCII stays raw");
+
+        auto loaded = loader.loadKit(kitFile);
+        expect(loaded != nullptr, "reload failed: " + loader.getLastError());
+        if (loaded)
+        {
+            expect(loaded->name == kit.name, "name");
+            expect(loaded->description == awkward, "description");
+            expect(loaded->tags == kit.tags, "tags");
+            expect(loaded->channelNames == kit.channelNames, "channel names");
+            expect(loaded->pieces[0].name == awkward, "piece name");
+            expect(loaded->pieces[0].articulations[0].name == awkward, "articulation name");
         }
 
         dir.deleteRecursively();

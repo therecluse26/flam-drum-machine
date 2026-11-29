@@ -143,6 +143,7 @@ Each layer is one audio file. Velocity layers and round robins are both written 
 - Types are strict. A value that cannot convert to its key's type fails the whole load with `YAML parsing error: ... bad conversion` and the line and column. For example `midiNote: 36.0` and `chokeGroup: null` both fail.
 - Quoted numbers convert (`"36"` reads as 36). Integers follow yaml-cpp rules, so a leading zero means octal: `midiNote: 036` reads as 30.
 - Booleans accept `true`/`false`, `yes`/`no` and `on`/`off`.
+- Floats must be finite. YAML's `.nan`, `.inf` and `-.inf` fail the load with, for example, `flamkit.yaml line 19: gain is .nan, but it must be a finite number`. A value too large for a float, such as `1e39`, fails as a bad conversion.
 - An empty or `~` string value reads as the literal text `null`. Omit the key, or write `""`.
 
 ---
@@ -151,12 +152,13 @@ Each layer is one audio file. Velocity layers and round robins are both written 
 
 `sampleFile` and `coverImage` use the same rules.
 
-- **Relative paths** are resolved against the folder that contains the kit file. Either `/` or `\` separates components, whichever OS wrote the kit, so file and folder names cannot contain `\`. In a double-quoted YAML string a backslash must be doubled (`"Samples\\Kick\\a.wav"`). Prefer `/`.
-- `..` is accepted, but a kit that points outside its own folder is no longer self-contained.
+- **Relative paths** are resolved against the folder that contains the kit file. Either `/` or `\` separates components, whichever OS wrote the kit, so a relative path cannot name a file or folder whose name contains `\` (possible on macOS and Linux). In a double-quoted YAML string a backslash must be doubled (`"Samples\\Kick\\a.wav"`). Prefer `/`.
+- A leading `./` (or `.\`) is allowed and ignored. `..` is accepted, but a kit that points outside its own folder is no longer self-contained.
+- On macOS and Linux a path that begins with `~` is a home directory (`~/Samples/a.wav`, `~user/Samples/a.wav`), not a relative path. A relative path whose first folder or file name starts with `~` must be written with a leading `./`, as in `./~takes/kick.wav`.
 - **Absolute paths** load, because older FlamForge exports wrote them. They only work on the OS and machine that wrote them. A Windows `C:\...` path read on Linux or macOS is treated as relative and the file is not found.
 - Match the case of file names exactly. Linux file systems are case-sensitive.
 
-**What `FlamKitLoader::saveKit` writes.** Each sample or cover file inside the kit file's folder tree is written relative to that folder, with `/` separators, so the folder can be moved, zipped or shared. A file outside the tree is written as its absolute native path, so the kit still loads on this machine, and the file is listed in `FlamKitLoader::getNonPortablePaths()` until the next `saveKit` call. saveKit never writes `../` paths, because they break as soon as the kit folder is moved on its own. FlamForge's exporter copies these files into `ExportResult::nonPortablePaths` and adds a warning to its message. FlamForge itself writes every sample under `<kit>/Samples/`, so its exports are always portable.
+**What `FlamKitLoader::saveKit` writes.** Each sample or cover file inside the kit file's folder tree is written relative to that folder, with `/` separators and a leading `./` when the path starts with `~`, so the folder can be moved, zipped or shared. A file outside the tree, or one whose path inside it contains `\` on macOS or Linux, is written as its absolute native path (absolute paths keep `\` as part of the name), so the kit still loads on this machine, and the file is listed in `FlamKitLoader::getNonPortablePaths()` until the next `saveKit` call. saveKit never writes `../` paths, because they break as soon as the kit folder is moved on its own. FlamForge's exporter copies these files into `ExportResult::nonPortablePaths` and adds a warning to its message. FlamForge itself writes every sample under `<kit>/Samples/`, so its exports are always portable.
 
 ---
 
@@ -217,7 +219,7 @@ Loading fails, and `FlamKitLoader::getLastError()` explains why, when:
 - the file is missing or empty, or its extension is not `.yaml`/`.yml`;
 - it is not valid YAML, or its top level is not a map;
 - `formatVersion` is malformed or newer than supported;
-- any value has the wrong type (see [Value parsing](#value-parsing));
+- any value has the wrong type, or a float is NaN or infinite (see [Value parsing](#value-parsing));
 - `name` is missing or empty;
 - there are no pieces, a piece has no articulations, or an articulation has no layers.
 
@@ -225,7 +227,9 @@ Nothing else is checked: MIDI note range, duplicate notes, velocity range order,
 
 ## What `saveKit` writes
 
-`FlamKitLoader::saveKit` writes `formatVersion` first, then every key in the tables above, including the ignored ones, so a kit loads back with the same values. Strings are double-quoted and escaped. Floats are written with the fewest digits that read back as the same value. Paths follow the [Paths](#paths) rules. Comments, unknown keys, `channels[].index` and the keys FlamKit does not read (such as `license`) are not preserved.
+`FlamKitLoader::saveKit` writes `formatVersion` first, then every key in the tables above, including the ignored ones, so a kit loads back with the same values. Strings are double-quoted, with `\`, `"`, line breaks, tabs and every other character YAML does not allow raw (control characters, `U+0085`, `U+2028`, `U+2029`, `U+FEFF`) written as escapes such as `\n` or `\u0001`. Floats are written with the fewest digits that read back as the same value. Paths follow the [Paths](#paths) rules. Comments, unknown keys, `channels[].index` and the keys FlamKit does not read (such as `license`) are not preserved.
+
+`saveKit` checks the kit as the loader would, and writes nothing if the check fails. In particular it refuses a NaN or infinite number rather than writing a file that cannot be read back, and the error names the field, for example `Invalid kit data: pieces[0].articulations[0].layers[1].gain (piece "Snare") is not a finite number (it is NaN or infinite)`.
 
 ---
 
