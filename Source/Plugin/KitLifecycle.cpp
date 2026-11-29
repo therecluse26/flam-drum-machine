@@ -909,8 +909,8 @@ bool Lifecycle::reconfigure(juce::uint32 generation)
 
         case Outcome::Layout::Variant:
             // Variants of a kit share their microphones, so normally nothing changes. Should a
-            // variant declare other channels, rebuild for them and carry every setting over by
-            // index rather than reset the strips.
+            // variant declare other channels, rebuild for them and carry the settings over
+            // (by microphone name where possible) rather than reset the strips.
             if (const auto live = mixer.getState(); Mixer::getChannelNamesFromState(live) != outcome.channelNames)
             {
                 names = outcome.channelNames;
@@ -931,9 +931,11 @@ bool Lifecycle::reconfigure(juce::uint32 generation)
                             preparedBlockSize > 0 ? preparedBlockSize : 512);
     }
 
-    // Applied only after the layout exists: channel settings are matched by index.
+    // Applied only after the layout exists. The mixer matches channel settings by position, so
+    // line them up with the layout by microphone name first where that is unambiguous.
     if (pending.isValid())
-        mixer.setState(pending);
+        mixer.setState(matchChannelsToLayout(pending, rebuild ? names
+                                                             : Mixer::getChannelNamesFromState(mixer.getState())));
 
     {
         const std::lock_guard<std::mutex> lock(sessionMutex);

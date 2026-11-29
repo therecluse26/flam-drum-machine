@@ -5,6 +5,7 @@
 #include "KitSession.h"
 #include "../Formats/FlamKitLoader.h"
 #include "../Repository/KitIndex.h"
+#include <algorithm>
 
 namespace flam {
 
@@ -141,6 +142,49 @@ juce::File findKit(const KitReference& reference, const juce::Array<juce::File>&
                     return candidate;
 
     return {};
+}
+
+// ============================================================================
+// Mixer state
+
+juce::ValueTree matchChannelsToLayout(const juce::ValueTree& mixerState, const std::vector<juce::String>& layout)
+{
+    static const juce::Identifier channelType("Channel"), nameId("name"), indexId("index");
+
+    auto namedAndUnique = [](const juce::StringArray& names) {
+        for (int i = 0; i < names.size(); ++i)
+            if (names[i].isEmpty() || names.indexOf(names[i]) != i)
+                return false;
+        return !names.isEmpty();
+    };
+
+    juce::StringArray target;
+    for (const auto& name : layout)
+        target.add(name);
+
+    juce::StringArray saved;
+    for (const auto& child : mixerState)
+        if (child.hasType(channelType))
+            saved.add(child[nameId].toString());
+
+    const bool byName = namedAndUnique(saved) && namedAndUnique(target)
+                     && std::any_of(saved.begin(), saved.end(), [&](const juce::String& n) { return target.contains(n); });
+    if (!byName)
+        return mixerState;
+
+    auto matched = mixerState.createCopy();
+    for (int i = matched.getNumChildren(); --i >= 0;)
+    {
+        auto child = matched.getChild(i);
+        if (!child.hasType(channelType))
+            continue;
+
+        if (const int index = target.indexOf(child[nameId].toString()); index >= 0)
+            child.setProperty(indexId, index, nullptr);
+        else
+            matched.removeChild(i, nullptr);
+    }
+    return matched;
 }
 
 KitLocations KitLocations::fromSettings()

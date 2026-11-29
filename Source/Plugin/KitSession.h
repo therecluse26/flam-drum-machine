@@ -66,6 +66,17 @@ struct KitReference
  */
 juce::File findKit(const KitReference& reference, const juce::Array<juce::File>& searchRoots);
 
+/**
+ * Lines a saved mixer state's channels up with a channel layout before Mixer::setState(),
+ * which matches channels by position. When every saved channel and every layout channel has a
+ * name, the names are unique on each side, and at least one is shared, each saved channel
+ * moves to the position of its name (a kit whose microphones were reordered or added to since
+ * the save), and saved channels the layout does not name are dropped, so their strips start
+ * fresh. Otherwise the state is returned as it is: matched by position. Master settings are
+ * never touched.
+ */
+juce::ValueTree matchChannelsToLayout(const juce::ValueTree& mixerState, const std::vector<juce::String>& layout);
+
 /** Kit lifecycle state the processor reports to its editor. */
 enum class KitStatus
 {
