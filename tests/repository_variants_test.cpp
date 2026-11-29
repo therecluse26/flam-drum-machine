@@ -777,11 +777,12 @@ TEST_CASE ("ids differing only in case cannot download into one directory at onc
 {
     ScopedMessageManager mm;
     TempRoot tmp;
+    juce::WaitableEvent release (true);                       // outlives mgr, which waits for its jobs
     RepositoryManager mgr (tmp.kits());
     RecordingListener events;
     mgr.addListener (&events);
 
-    auto zip = makeBigKitZip (tmp.assets(), 16);              // slow enough to still be running
+    auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
     const auto sha = sha256Of (zip);
     const auto indexFor = [&] (const juce::String& id)
     {
@@ -790,10 +791,14 @@ TEST_CASE ("ids differing only in case cannot download into one directory at onc
             + R"(", "sizeBytes": )" + juce::String (zip.getSize()) + R"(, "checksumSha256": ")" + sha + R"(" } ] } ] })";
     };
 
+    // The first download waits at its first extracted file until both are
+    // requested, so it is still running whatever this machine's speed.
+    mgr.onFileExtracted = [&] (const juce::File&) { release.wait(); };
     mgr.setIndexFromJson (indexFor ("Kit"), "r");
     mgr.downloadKit ("Kit", 44100.0);
     mgr.setIndexFromJson (indexFor ("kit"), "r");            // a later index changed the id's case
     mgr.downloadKit ("kit", 44100.0);
+    release.signal();                                         // manual reset: every later file passes too
     events.pump ([&] { return events.completed.size() + events.failed.size() >= 2; }, 60000);
     mgr.removeListener (&events);
 
