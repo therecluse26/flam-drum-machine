@@ -77,6 +77,8 @@ target_sources(FLAM
     PRIVATE
         Source/Plugin/PluginProcessor.cpp
         Source/Plugin/PluginEditor.cpp
+        Source/Plugin/KitSession.cpp
+        Source/Plugin/KitLifecycle.cpp
         Source/Plugin/StandaloneApp.cpp
         Source/Core/FlamEngine.cpp
         Source/Core/VoiceManager.cpp

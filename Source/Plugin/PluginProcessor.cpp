@@ -4,9 +4,12 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "KitLifecycle.h"
 #include "../Core/VoiceManager.h"
 
 namespace flam {
+
+const juce::Identifier FlamAudioProcessor::stateType { "FlamKitSession" };
 
 juce::AudioProcessor::BusesProperties FlamAudioProcessor::createBusLayout()
 {
@@ -91,9 +94,19 @@ FlamAudioProcessor::FlamAudioProcessor()
     compThresholdParam = dynamic_cast<juce::AudioParameterFloat*>(parameters.getParameter("comp_threshold"));
     compRatioParam = dynamic_cast<juce::AudioParameterFloat*>(parameters.getParameter("comp_ratio"));
     compMakeupGainParam = dynamic_cast<juce::AudioParameterFloat*>(parameters.getParameter("comp_makeup_gain"));
+
+    // Last: its worker drives the engine and mixer above. No kit is loaded here — the host
+    // restores state next, and only an instance without restored state gets the default kit
+    // (see prepareToPlay / createEditor).
+    kitLifecycle = std::make_unique<KitLifecycle>(*this);
 }
 
-FlamAudioProcessor::~FlamAudioProcessor() = default;
+FlamAudioProcessor::~FlamAudioProcessor()
+{
+    // Join the kit worker before the engine and mixer it uses are destroyed.
+    kitLifecycle->stop();
+    removeAllChangeListeners();
+}
 
 const juce::String FlamAudioProcessor::getName() const
 {
@@ -162,42 +175,18 @@ void FlamAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
     engine.prepareToPlay(sampleRate, samplesPerBlock);
 
-    if (perChannelMixer)
-    {
-        // Get required channel count from engine (based on loaded kit)
-        const int requiredChannels = engine.getRequiredChannelCount();
+    // Re-prepare the mixer's DSP only. Its channel layout belongs to the kit and is set by the
+    // kit lifecycle; rebuilding it here would wipe the restored mixer settings.
+    kitLifecycle->prepareMixer(sampleRate, samplesPerBlock);
 
-        // Configure mixer for correct number of channels
-        std::vector<juce::String> channelNames;
-        for (int i = 0; i < requiredChannels; ++i)
-            channelNames.push_back("Channel " + juce::String(i + 1));
-
-        perChannelMixer->setNumChannels(requiredChannels, channelNames);
-        perChannelMixer->prepareToPlay(sampleRate, samplesPerBlock);
-
-        // Pre-allocate output buffer for stereo mix (input buffer not needed - use engine's directly)
-        mixerOutputBuffer.setSize(2, samplesPerBlock, false, false, true);
-    }
+    // Main Mix (stereo) + one mono bus per possible mixer channel, so a kit change never
+    // needs a reallocation on the audio thread.
+    mixerOutputBuffer.setSize(2 + Mixer::maxChannels, samplesPerBlock, false, false, true);
 
     updateEngineParameters();
-}
 
-void FlamAudioProcessor::configureMixerForChannels(const std::vector<juce::String>& channelNames)
-{
-    if (!perChannelMixer || channelNames.empty())
-        return;
-
-    // setNumChannels() rebuilds `channels` and prepareToPlay() reallocates the per-channel
-    // FX buffers — both are read by process() on the audio thread. suspendProcessing(true)
-    // acquires JUCE's callback lock so no processBlock() runs during the swap, which keeps
-    // `channels` and `channelFXBuffers` in lockstep (the contract documented in Mixer.h).
-    suspendProcessing(true);
-    perChannelMixer->setNumChannels(static_cast<int>(channelNames.size()), channelNames);
-    // If the host hasn't called prepareToPlay() yet, getSampleRate()/getBlockSize() are 0;
-    // that's harmless because no processBlock runs before the host's prepareToPlay, which
-    // re-sizes everything. In the normal standalone ordering these are already valid.
-    perChannelMixer->prepareToPlay(getSampleRate(), getBlockSize());
-    suspendProcessing(false);
+    // A brand-new instance (no restored state, no user choice) gets the default kit.
+    kitLifecycle->requestDefaultIfIdle();
 }
 
 void FlamAudioProcessor::releaseResources()
@@ -231,6 +220,11 @@ void FlamAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     const int numSamples = buffer.getNumSamples();
 
     updateEngineParameters();
+
+    // Offline render straight after a restore: wait for the kit instead of rendering silence.
+    // Real-time processing never waits; it plays whatever is loaded.
+    if (isNonRealtime() && kitLifecycle->isLoadInFlight())
+        kitLifecycle->finishLoadForOfflineRender();
 
     // Process audio through the engine (renders voices to multi-channel internal buffer)
     engine.processBlock(buffer, midiMessages);
@@ -300,23 +294,95 @@ bool FlamAudioProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* FlamAudioProcessor::createEditor()
 {
+    // Covers hosts that open the editor before the first prepareToPlay.
+    kitLifecycle->requestDefaultIfIdle();
     return new FlamAudioProcessorEditor(*this);
 }
 
+// ============================================================================
+// Kit lifecycle
+
+void FlamAudioProcessor::loadKit(const juce::File& kitFile)
+{
+    kitLifecycle->requestLoad(kitFile);
+}
+
+KitSnapshot FlamAudioProcessor::getKitSnapshot() const
+{
+    return kitLifecycle->getSnapshot();
+}
+
+bool FlamAudioProcessor::waitForKitLoad(int timeoutMs) const
+{
+    return kitLifecycle->waitUntilIdle(timeoutMs);
+}
+
+void FlamAudioProcessor::setKitLocations(KitLocations locations)
+{
+    kitLifecycle->setLocations(std::move(locations));
+}
+
+// ============================================================================
+// State
+//
+// Version 2 (current):
+//   <FlamKitSession version="2">
+//     <FLAM .../>                APVTS parameters (the whole v1 blob)
+//     <Kit path name dirName/>   omitted while the session has no kit choice
+//     <MixerState .../>          Mixer::getState()
+//   </FlamKitSession>
+// Version 1 (legacy): a bare <FLAM .../> APVTS tree. It restores the parameters, and the kit
+// comes from the default, as it did when the editor picked it.
+
 void FlamAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
-    auto state = parameters.copyState();
-    std::unique_ptr<juce::XmlElement> xml(state.createXml());
-    copyXmlToBinary(*xml, destData);
+    juce::ValueTree session(stateType);
+    session.setProperty("version", stateVersion, nullptr);
+    session.appendChild(parameters.copyState(), nullptr);
+    kitLifecycle->writeState(session);
+
+    if (auto xml = session.createXml())
+        copyXmlToBinary(*xml, destData);
 }
 
 void FlamAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 {
-    std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
+    const std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
+    if (xmlState == nullptr)
+        return;
 
-    if (xmlState != nullptr)
-        if (xmlState->hasTagName(parameters.state.getType()))
-            parameters.replaceState(juce::ValueTree::fromXml(*xmlState));
+    const auto paramsType = parameters.state.getType();
+
+    // Version 1: plain APVTS state.
+    if (xmlState->hasTagName(paramsType))
+    {
+        parameters.replaceState(juce::ValueTree::fromXml(*xmlState));
+        kitLifecycle->requestDefaultIfIdle();
+        return;
+    }
+
+    if (!xmlState->hasTagName(stateType))
+        return;
+
+    // Version 2+. Children are looked up by type, so a newer version that only adds nodes
+    // still restores here.
+    const auto session = juce::ValueTree::fromXml(*xmlState);
+
+    if (const auto params = session.getChildWithName(paramsType); params.isValid())
+        parameters.replaceState(params.createCopy());
+
+    const auto reference = KitReference::fromValueTree(session.getChildWithName(KitReference::treeType));
+
+    if (reference.isEmpty())
+    {
+        // The session never chose a kit: keep the current one, or start the default.
+        kitLifecycle->requestDefaultIfIdle();
+        return;
+    }
+
+    // The restored kit always wins over the default. Its mixer state is applied once the mixer
+    // is configured for the kit's channels (or for the saved layout, if the kit is missing).
+    kitLifecycle->requestRestore(reference, session.getChildWithName("MixerState"));
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout FlamAudioProcessor::createParameterLayout()

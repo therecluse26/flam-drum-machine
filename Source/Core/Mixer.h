@@ -27,13 +27,20 @@ namespace flam {
  * All audio processing is real-time safe and allocation-free.
  *
  * Thread-safety:
- * - Parameter setters/getters are thread-safe (atomics)
- * - process() is audio-thread only
- * - setNumChannels() and prepareToPlay() must be called with processing suspended
+ * - Parameter setters/getters are thread-safe (atomics). Per-channel accessors also take a
+ *   read lock on the channel list, so they may run on any non-audio thread (UI timers, a
+ *   host's getStateInformation thread) even while another thread calls setNumChannels().
+ * - process() is audio-thread only and takes no lock.
+ * - setNumChannels() and prepareToPlay() must be called with processing suspended (or from
+ *   inside the processor's own callback), so they never overlap process(). They take the
+ *   write lock, which makes them safe against the per-channel accessors above.
  */
 class Mixer
 {
 public:
+    /** Highest channel count the mixer (and the plugin's 16 mono buses) supports. */
+    static constexpr int maxChannels = 16;
+
     /**
      * @brief Output routing destinations
      */
@@ -52,7 +59,7 @@ public:
 
     /**
      * @brief Configure mixer for a specific number of channels
-     * @param numChannels Number of microphone channels (1-16)
+     * @param numChannels Number of microphone channels (clamped to 0..maxChannels)
      * @param channelNames Names for each channel (from flamkit.yaml)
      *
      * Must be called with processing suspended. Clears existing configuration.
@@ -62,9 +69,9 @@ public:
 
     /**
      * @brief Get current number of channels
-     * @return Channel count
+     * @return Channel count. Lock-free, so the audio thread may call it.
      */
-    int getNumChannels() const { return static_cast<int>(channels.size()); }
+    int getNumChannels() const { return numChannelsCached.load(); }
 
     /**
      * @brief Prepare mixer for audio processing
@@ -261,8 +268,19 @@ public:
     /**
      * @brief Restore state from ValueTree
      * @param state State to restore
+     *
+     * Channel settings are matched by index, so configure the mixer for the kit's channels
+     * (setNumChannels) first. Channels missing from the state keep their current settings;
+     * out-of-range values are clamped by the setters.
      */
     void setState(const juce::ValueTree& state);
+
+    /**
+     * @brief Channel layout recorded in a getState() tree
+     * @return One name per saved channel (index 0..N-1, at most maxChannels). Empty when the
+     *         tree holds no channels. Used to rebuild the saved layout when the kit is missing.
+     */
+    static std::vector<juce::String> getChannelNamesFromState(const juce::ValueTree& state);
 
 private:
     // ========================================================================
@@ -293,6 +311,31 @@ private:
     };
 
     std::vector<std::unique_ptr<ChannelStrip>> channels;
+    std::atomic<int> numChannelsCached{0};
+
+    // Guards the `channels` list itself (not the atomics inside each strip). Writers:
+    // setNumChannels/prepareToPlay. Readers: every per-channel accessor. process() skips it
+    // because it never overlaps a writer (see the class thread-safety notes).
+    mutable juce::ReadWriteLock channelsLock;
+
+    // Runs fn(strip) under the read lock if channelIndex is valid.
+    template <typename Fn>
+    void withChannel(int channelIndex, Fn&& fn) const
+    {
+        const juce::ScopedReadLock sl(channelsLock);
+        if (channelIndex >= 0 && channelIndex < static_cast<int>(channels.size()))
+            fn(*channels[static_cast<size_t>(channelIndex)]);
+    }
+
+    // Returns fn(strip) under the read lock, or fallback if channelIndex is invalid.
+    template <typename T, typename Fn>
+    T readChannel(int channelIndex, T fallback, Fn&& fn) const
+    {
+        const juce::ScopedReadLock sl(channelsLock);
+        if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
+            return fallback;
+        return fn(*channels[static_cast<size_t>(channelIndex)]);
+    }
 
     // Master section (Main Mix only)
     std::atomic<float> masterVolumeDb{0.0f};
@@ -318,7 +361,6 @@ private:
 
     float dbToGain(float db) const;
     float gainToDb(float gain) const;
-    void updateVolumeGain(int channelIndex);
 
     void processChannelToMainMix(
         size_t chIdx,

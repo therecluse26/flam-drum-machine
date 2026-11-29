@@ -7,12 +7,32 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "../Core/FlamEngine.h"
 #include "../Core/Mixer.h"
+#include "KitSession.h"
 
 namespace flam {
 
-class FlamAudioProcessor : public juce::AudioProcessor
+/**
+ * FLAM's plugin processor. It owns the kit lifecycle: loading a kit, configuring the mixer for
+ * the kit's channels, and saving/restoring both with the session. The editor is only a client
+ * (see loadKit() / getKitSnapshot() and the ChangeBroadcaster notifications).
+ *
+ * Threading:
+ *   - loadKit(), getKitSnapshot(), waitForKitLoad(), get/setStateInformation(): any non-audio
+ *     thread. They return without waiting for kit I/O.
+ *   - Kit parsing, engine loading and mixer reconfiguration run on one processor-owned worker
+ *     thread, joined in the destructor. Later requests supersede earlier ones.
+ *   - Listeners are told (asynchronously, on the message thread) when a request starts and
+ *     when it finishes or fails.
+ */
+class FlamAudioProcessor : public juce::AudioProcessor,
+                           public juce::ChangeBroadcaster
 {
 public:
+    /** Root tag of the session state written by getStateInformation(). Version 1 is the
+        legacy format: a bare APVTS tree tagged "FLAM", still accepted on restore. */
+    static const juce::Identifier stateType;  // "FlamKitSession"
+    static constexpr int stateVersion = 2;
+
     FlamAudioProcessor();
     ~FlamAudioProcessor() override;
 
@@ -50,9 +70,27 @@ public:
 
     Mixer* getMixer() { return perChannelMixer.get(); }
 
-    /** Reconfigure the per-channel mixer for a kit's channels. Safe to call from the
-        message thread: suspends audio processing while channels + FX buffers are rebuilt. */
-    void configureMixerForChannels(const std::vector<juce::String>& channelNames);
+    // ========================================================================
+    // Kit lifecycle
+
+    /** Asynchronously load a kit chosen by the user. The mixer is reset for the kit's channels.
+        Supersedes any load or restore still in flight. Any non-audio thread. */
+    void loadKit(const juce::File& kitFile);
+
+    /** Current kit status, reference and metadata. Any non-audio thread. */
+    KitSnapshot getKitSnapshot() const;
+
+    /** Block until no kit request is in flight (the mixer is configured and any restored
+        mixer state applied). Returns false on timeout. Not for the audio thread. */
+    bool waitForKitLoad(int timeoutMs) const;
+
+    /** Replace where the default kit and moved kits are looked up. Call before the first
+        prepareToPlay / setStateInformation / createEditor (tests use this to stay out of the
+        user's settings). */
+    void setKitLocations(KitLocations locations);
+
+    /** Implementation of the kit lifecycle (KitLifecycle.h); not part of the editor's API. */
+    class KitLifecycle;
 
 private:
     // Helper to create bus properties (called before base class initialization)
@@ -61,7 +99,7 @@ private:
     FlamEngine engine;
     std::unique_ptr<Mixer> perChannelMixer;
     juce::AudioProcessorValueTreeState parameters;
-    
+
     juce::AudioParameterFloat* humanizationParam{nullptr};
     juce::AudioParameterFloat* masterVolumeParam{nullptr};
     juce::AudioParameterFloat* closeVolumeParam{nullptr};
@@ -102,6 +140,10 @@ private:
 
     // Pre-allocated buffer for mixer stereo output (real-time safe)
     juce::AudioBuffer<float> mixerOutputBuffer;
+
+    // Kit loading worker + session kit state. Stopped (joined) first in the destructor, so it
+    // never outlives the engine or mixer it drives.
+    std::unique_ptr<KitLifecycle> kitLifecycle;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FlamAudioProcessor)
 };
