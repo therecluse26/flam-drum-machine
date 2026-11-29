@@ -151,6 +151,11 @@ public:
         install starts. */
     std::function<void (const juce::File&)> onFileExtracted;
 
+    /** Test seam: if set, installVariant() calls it on its own thread while it
+        hashes the downloaded archive, with the bytes hashed so far. Set it
+        before an install starts. */
+    std::function<void (juce::int64)> onBytesVerified;
+
     /**
      * Async fetch/cache of cover art for an entry. If the cover is already
      * cached on disk it is loaded directly without a network request.

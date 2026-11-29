@@ -183,29 +183,42 @@ const char* const kCancelledExtracting = "Cancelled while extracting the kit";
 class CancellableInputStream final : public juce::InputStream
 {
 public:
-    CancellableInputStream (juce::InputStream& source, const std::atomic<bool>& cancel)
-        : source_ (source), cancel_ (cancel) {}
+    CancellableInputStream (juce::InputStream& source, const std::atomic<bool>& cancel,
+                            const std::function<void (juce::int64)>* onRead = nullptr)
+        : source_ (source), cancel_ (cancel), onRead_ (onRead) {}
 
     juce::int64 getTotalLength() override       { return source_.getTotalLength(); }
     bool isExhausted() override                 { return cancel_.load() || source_.isExhausted(); }
-    int read (void* dest, int n) override       { return cancel_.load() ? 0 : source_.read (dest, n); }
+    int read (void* dest, int n) override
+    {
+        if (cancel_.load())
+            return 0;
+        const int got = source_.read (dest, n);
+        if (got > 0 && onRead_ != nullptr && *onRead_)
+            (*onRead_) (delivered_ += got);
+        return got;
+    }
     juce::int64 getPosition() override          { return source_.getPosition(); }
     bool setPosition (juce::int64 pos) override { return source_.setPosition (pos); }
 
 private:
     juce::InputStream& source_;
     const std::atomic<bool>& cancel_;
+    const std::function<void (juce::int64)>* onRead_;
+    juce::int64 delivered_ = 0;
 };
 
 /** Hex SHA-256 of `length` bytes of `file` from `offset` (-1 = to the end), or an
-    empty string if the file cannot be read or `cancel` was set part-way. */
-juce::String sha256Of (const juce::File& file, int64_t offset, int64_t length, const std::atomic<bool>& cancel)
+    empty string if the file cannot be read or `cancel` was set part-way. `onRead`,
+    if given and set, is told the bytes hashed so far after every read. */
+juce::String sha256Of (const juce::File& file, int64_t offset, int64_t length, const std::atomic<bool>& cancel,
+                       const std::function<void (juce::int64)>* onRead = nullptr)
 {
     juce::FileInputStream fis (file);
     if (! fis.openedOk() || ! fis.setPosition (offset))
         return {};
     juce::BufferedInputStream buffered (fis, 1 << 20);   // juce::SHA256 reads 64 bytes at a time
-    CancellableInputStream in (buffered, cancel);
+    CancellableInputStream in (buffered, cancel, onRead);
     const auto hex = juce::SHA256 (in, length).toHexString();
     return cancel.load() ? juce::String() : hex;
 }
@@ -612,7 +625,7 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
                                    + " bytes, got " + juce::String (archive.getSize()));
 
     // ---- SHA-256 verification (mandatory; polls cancel, as hashing GBs takes a while) ----
-    if (sha256Of (archive, 0, -1, cancel) != variant.checksumSha256)
+    if (sha256Of (archive, 0, -1, cancel, &onBytesVerified) != variant.checksumSha256)
     {
         if (cancel.load())
             return juce::Result::fail (kCancelledVerifying);

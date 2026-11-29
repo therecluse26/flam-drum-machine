@@ -214,29 +214,22 @@ struct RecordingListener : RepositoryManager::Listener
 {
     juce::StringArray completed, failed;
     std::vector<std::pair<juce::String, juce::Image>> covers;
-    std::function<bool()> done;
 
     void repositoryRefreshed() override {}
     void repositoryFetchFailed (const juce::String&, const juce::String&) override {}
     void kitDownloadProgress (const juce::String&, float) override {}
-    void kitDownloadComplete (const juce::String& id, const juce::File&) override { completed.add (id); check(); }
-    void kitDownloadFailed (const juce::String& id, const juce::String& e) override { failed.add (id + ": " + e); check(); }
-    void coverImageReady (const juce::String& id, const juce::Image& img) override { covers.emplace_back (id, img); check(); }
-
-    void check()
-    {
-        if (done && done())
-            juce::MessageManager::getInstance()->stopDispatchLoop();
-    }
+    void kitDownloadComplete (const juce::String& id, const juce::File&) override { completed.add (id); }
+    void kitDownloadFailed (const juce::String& id, const juce::String& e) override { failed.add (id + ": " + e); }
+    void coverImageReady (const juce::String& id, const juce::Image& img) override { covers.emplace_back (id, img); }
 
     /** Dispatch messages until `until` holds (never, if empty) or `timeoutMs` passes.
-        Once per ScopedMessageManager: a stopped loop cannot be run again. */
-    void pump (std::function<bool()> until, int timeoutMs)
+        In short slices rather than runDispatchLoop(): on macOS that is [NSApp run],
+        which returns at once in a console program with no NSApplication. */
+    void pump (const std::function<bool()>& until, int timeoutMs)
     {
-        done = std::move (until);
-        juce::Timer::callAfterDelay (timeoutMs, [] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
-        juce::MessageManager::getInstance()->runDispatchLoop();
-        done = nullptr;
+        const auto deadline = juce::Time::getMillisecondCounterHiRes() + timeoutMs;
+        while (! (until && until()) && juce::Time::getMillisecondCounterHiRes() < deadline)
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
     }
 };
 
@@ -622,33 +615,28 @@ TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves n
     };
 
     const auto partial = tmp.kits().getChildFile (".partial");
-    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
     std::atomic<bool> cancel { false };
     juce::File yaml;
     auto r = juce::Result::ok();
 
     SECTION ("during verification")
     {
-        // The last downloaded chunk sets cancel, so verifying is the step that must
-        // notice it: stopping must take far less than hashing the whole archive,
-        // timed here on this machine as it is (sanitizers, load).
+        // Cancel once the first megabyte is hashed (a hook, so no timing): the
+        // hash must stop at its very next read, not run on to the end of the archive.
         const auto zip = makeBigKitZip (tmp.assets(), 4);    // 16 MB
-        const auto hashStart = now();
         publish (zip);
-        const auto hashMs = now() - hashStart;
-        double cancelledAt = 0.0;
-        r = mgr.installVariant (entry, v,
-                                [&] (float p)
-                                {
-                                    if (p >= 1.0f && ! cancel.exchange (true))
-                                        cancelledAt = now();
-                                },
-                                cancel, yaml);
-        const auto stopMs = now() - cancelledAt;
+        juce::int64 hashedAtCancel = 0, hashedInAll = 0;
+        mgr.onBytesVerified = [&] (juce::int64 bytes)
+        {
+            hashedInAll = bytes;
+            if (bytes >= (1 << 20) && ! cancel.exchange (true))
+                hashedAtCancel = bytes;
+        };
+        r = mgr.installVariant (entry, v, nullptr, cancel, yaml);
         CHECK (r.getErrorMessage() == "Cancelled while verifying the download");
-        REQUIRE (cancelledAt > 0.0);
-        INFO ("stopped in " << stopMs << " ms; a full hash takes " << hashMs << " ms");
-        CHECK (stopMs < hashMs / 2);
+        REQUIRE (hashedAtCancel >= (1 << 20));
+        CHECK (hashedInAll == hashedAtCancel);
+        CHECK (hashedInAll < zip.getSize() / 2);
     }
     SECTION ("during extraction")
     {
@@ -723,7 +711,16 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     REQUIRE (livePaused.load());
     auto liveFiles = partial.findChildFiles (juce::File::findFiles, false, "live@44100-full-*.zip");
     REQUIRE (liveFiles.size() == 1);
-    REQUIRE (liveFiles[0].setLastModificationTime (twoHoursAgo));
+    // Make it look stale, so only its live tag can save it. Windows will not re-date
+    // a file another handle is writing; there it stays fresh and the sweep's age
+    // rule keeps it instead.
+    const bool backdated = liveFiles[0].setLastModificationTime (twoHoursAgo);
+   #if JUCE_WINDOWS
+    if (! backdated)
+        WARN ("could not backdate the live download on Windows; the live-tag rule is not exercised here");
+   #else
+    REQUIRE (backdated);
+   #endif
 
     // A swap that died between its two moves: the old install sits in .partial
     // and its directory is gone, so the sweep must put it back.

@@ -48,6 +48,8 @@ target_compile_definitions(flam-tests
         # Engine sources compiled here count blocking waits and file opens on the render
         # path (Source/Core/RealtimeProbe.h); every other build compiles the probes out.
         FLAM_RT_PROBES=1
+        # Lets the repository tests pump the message loop (runDispatchLoopUntil).
+        JUCE_MODAL_LOOPS_PERMITTED=1
         # Path to Tests/Fixtures/ baked at compile time so GoldenRenderTest can
         # locate fixture assets regardless of working directory at runtime.
         FLAM_TEST_FIXTURES_DIR="${CMAKE_SOURCE_DIR}/L1Tests/Fixtures")
