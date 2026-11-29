@@ -24,13 +24,11 @@ struct SampleLayer
     float gain{1.0f};
     int roundRobinGroup{0};
 
-    // Hybrid streaming: preload buffer + metadata
-    std::shared_ptr<juce::AudioBuffer<float>> preloadBuffer;  // First PRELOAD_MS (100ms) cached in RAM
+    // Runtime, filled by the kit loader (not persisted). Hybrid streaming: the first
+    // PRELOAD_MS (100 ms) lives in RAM; the disk thread streams the rest per voice.
+    std::shared_ptr<juce::AudioBuffer<float>> preloadBuffer;
     double sourceSampleRate{44100.0};
     juce::int64 totalSampleLength{0};  // Total length of full sample file
-
-    // Legacy full-buffer loading (will be removed after migration)
-    std::shared_ptr<juce::AudioBuffer<float>> loadedSampleBuffer;
 };
 
 struct Articulation
