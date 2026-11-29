@@ -28,6 +28,7 @@ target_sources(flam-tests
         GoldenRenderTest.cpp    # FLA-56 / CTEST-5
         kit_demo_test.cpp       # flam-demo role mapping + sequence generation
         engine_streaming_test.cpp   # streaming, sample-accurate timing, one-shot hits
+        sample_rate_converter_test.cpp   # converter quality per tier, exactness, determinism
         AudioThreadAllocations.cpp  # heap-call counter for audio-thread scopes
         ${FLAM_DEMO_SOURCES}
         ${FLAM_ENGINE_SOURCES})
