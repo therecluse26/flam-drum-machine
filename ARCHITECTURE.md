@@ -50,8 +50,10 @@ Source/
 ├── Core/
 │   ├── FlamEngine.h/.cpp       ← Top-level audio engine (AudioProcessorGraph subclass) ✅
 │   ├── VoiceManager.h/.cpp     ← Voice pool (128), round-robin, choke groups ✅
-│   ├── SampleVoice.h/.cpp      ← Single playing voice (ADSR, interpolation, streaming) ✅
-│   ├── SampleStreamingManager.h/.cpp  ← Hybrid preload+disk streaming thread ✅
+│   ├── SampleVoice.h/.cpp      ← Single playing voice (ADSR, copy-with-gain, streaming) ✅
+│   ├── SampleStreamingManager.h/.cpp  ← Hybrid preload+disk streaming, disk workers ✅
+│   ├── SampleRateConverter.h/.cpp     ← Polyphase windowed-sinc rate conversion, two tiers ✅
+│   ├── ConvertedSampleCache.h/.cpp    ← Bounded cache of whole converted samples ✅
 │   └── Mixer.h/.cpp            ← Per-channel mixer with FX chain (16 buses) ✅
 ├── DSP/
 │   ├── TenBandGraphicEQ.h/.cpp ← 10-band graphic EQ (ISO 1/3-octave) ✅ (via Mixer)
@@ -121,8 +123,9 @@ Manages the voice pool and kit metadata.
 - **One-shot hits:** a voice plays its whole sample. Only a choke, a same-note retrigger (40 ms quick release) or a steal stops it early; each of these also lowers the voice's stream end so the disk stops fetching what won't play.
 - **Choke groups:** when a new note triggers a choke group, `handleChokeGroup()` stops all voices in that group except the new one
 - **Round-robin:** per-MIDI-note `RecentSampleHistory` (ring buffer, 10 entries) prevents immediate repetition; `findBestLayer()` picks a random layer among the velocity-matching ones not recently played, falling back to the nearest layer. It allocates nothing (count, then walk to the k-th candidate).
-- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` swaps the kit under `voiceLock` (after silencing every voice), then a joinable loader thread reads each layer's preload, sizes the stream pool for the kit (`configureStreamPool()`), and publishes the preloads under `voiceLock`. The old kit is destroyed only after the disk thread has been quiesced (`retireKit()`).
-- **SpinLock:** `voiceLock` serialises everything that touches voices or stream slots: `renderNextBlock`, `triggerNote` (audio thread, and message thread for UI pads), `releaseNote`, kit swap and preload publishing. Nothing that holds it allocates, frees or does I/O.
+- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` swaps the kit under `voiceLock` (after silencing every voice), then a joinable loader thread reads each layer's preload at the host rate (converted with the best tier when the file's rate differs), sizes the stream pool and installs one converter pair per differing source rate (`installStreaming()`), and publishes the preloads under `voiceLock`. The old kit is destroyed only after the disk workers have been quiesced (`retireKit()`).
+- **Host rate change:** `prepareToPlay()` at a new rate stops any load, closes every voice, empties the converted-sample cache and sets `preloadRate = 0`, then relaunches the loader to rebuild every preload at the new rate. `triggerNote()` starts nothing while `preloadRate` differs from the host rate, so during the rebuild the kit is silent; it never plays the old preloads at the wrong pitch. Same rate: nothing is redone.
+- **SpinLock:** `voiceLock` serialises everything that touches voices or stream slots: `renderNextBlock`, `triggerNote` (audio thread, and message thread for UI pads), `releaseNote`, kit swap, preload publishing and the cache's published table. Nothing that holds it allocates, frees or does I/O.
 - `offlineMode` (`flam-render`, `flam-demo -o`): preloads whole samples (up to 30 s) and implies non-realtime rendering.
 
 ### SampleVoice (`Source/Core/SampleVoice.h`, `SampleVoice.cpp`) ✅
@@ -130,20 +133,41 @@ Manages the voice pool and kit metadata.
 Renders a single playing sample voice. Each `VoiceManager::Voice` owns one `SampleVoice`.
 
 - ADSR envelope per `Articulation` (attack/hold/decay/sustain/release)
-- Hybrid playback: reads `preloadBuffer` (first 100 ms in RAM), then its own ring in `SampleStreamingManager`. Each `SampleVoice` is bound to one ring slot for life, so the ring travels with it into a fade slot.
-- Block-based: per-sample gains (velocity × ADSR × steal fade) go into a scratch buffer, then matched-rate playback is `FloatVectorOperations::addWithMultiply` over contiguous preload and ring spans. Mismatched rates use linear interpolation, in `mixInterpolated()` only. Positions are host-rate frames.
+- Hybrid playback: reads `preloadBuffer` (first 100 ms in RAM, at the host rate), then its own ring in `SampleStreamingManager`, also at the host rate. A converted sample the cache holds whole plays from the cache entry instead and opens no stream. Each `SampleVoice` is bound to one ring slot for life, so the ring travels with it into a fade slot.
+- Block-based copy-with-gain: per-sample gains (velocity × ADSR × steal fade) go into a scratch buffer, then `FloatVectorOperations::addWithMultiply` over contiguous preload, cache or ring spans. There is no interpolation on the audio thread at any rate. Positions and lengths are host frames: a file of S frames lasts `ceil(S × L / M)` host frames (`RateRatio::targetLengthOf`).
 - The voice ends at the earliest of: source end, release end, steal-fade end. Late streamed frames play as silence (realtime) and the rest of the hit stays time-aligned; in non-realtime mode the voice waits for them.
+
+### SampleRateConverter (`Source/Core/SampleRateConverter.h`, `SampleRateConverter.cpp`) ✅
+
+Polyphase Kaiser-windowed-sinc conversion for one rate pair and tier, self-contained (no dependency).
+
+- **Exact ratio:** rates are compared at 1 mHz and reduced to M/L (44.1 → 48 kHz is 147/160). Target frame h sits at source position h·M/L, computed in integers, so nothing drifts. Ratios with L ≤ 1024 use an exact table (one row per phase); others interpolate linearly between rows of a finer table.
+- **Stateless:** each target frame is computed from the source alone, with zero group delay. Preload, tail and cache conversions of the same sample agree frame for frame however they are chunked, which makes the preload/tail seam exact and non-realtime renders block-size invariant.
+- **Tiers:** `best` (120 dB Kaiser, stopband at the lower Nyquist; preloads, cache, non-realtime tails) and `realtime` (96 dB, transition band allowed to alias only above 20 kHz; tails during live playback). Passband edge 20 kHz (scaled down for rates below 44.1 kHz).
+- **Deterministic:** the table is built with basic IEEE operations, sqrt and its own sin/Bessel; the dot product has a fixed order; `SampleRateConverter.cpp` is compiled with floating-point contraction off. Output is bit-identical across compilers and optimisation levels (pinned by `[resampler][determinism]`).
+
+### ConvertedSampleCache (`Source/Core/ConvertedSampleCache.h`, `ConvertedSampleCache.cpp`) ✅
+
+Whole samples converted to the host rate, for the layers hit most often; used only for samples whose rate differs from the host's.
+
+- **Budget:** 32 MiB by default (`setBudget()`), counting published, filling and evicted-but-playing entries; one entry ≤ a quarter of it; at most 64 entries.
+- **Policy:** a layer becomes a candidate after 2 hits. Eviction takes the fewest hits, then the least recently hit; a candidate must outrank every entry it evicts. Hit counts halve every 512 hits.
+- **Threads:** `acquire()`/`release()` run under `voiceLock` and never allocate or block (hits go through an `AbstractFifo`). Disk worker 0 maintains and fills it (best tier, 4096 frames per step, only when no ring needs data) and only ever `tryEnter`s `voiceLock`. An evicted entry is freed only once no voice plays it.
+- **Stats:** `getStats()` (bytes, budget, entries, retired, hits, fills, evictions) for tests and metering.
 
 ### SampleStreamingManager (`Source/Core/SampleStreamingManager.h`, `SampleStreamingManager.cpp`) ✅
 
-A fixed pool of per-voice read-ahead rings plus one disk thread (`juce::Thread`, priority `high`).
+A fixed pool of per-voice read-ahead rings, the disk workers that fill them (`DEFAULT_DISK_WORKERS = 2` threads, priority `high`), and the converted-sample cache.
 
-- `PRELOAD_MS = 100` — 100 ms of each sample preloaded into `SampleLayer::preloadBuffer`
+- `PRELOAD_MS = 100` — 100 ms of each sample preloaded into `SampleLayer::preloadBuffer`, in host frames
 - **Pool:** one ring per voice slot (136), `RING_FRAMES = 16384` frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. A 13-channel kit reserves 832 KiB per voice, 110.5 MiB in total; a stereo kit 17 MiB. The pool is allocated (not zeroed) on the kit-load thread, only when the kit's width changes. Pages are touched only by slots that actually stream, so the resident set follows the polyphony in use.
-- **Per-slot state** is atomics only: write head (stream generation | frame, published by a CAS), read floor, stream end. The consumer (`SampleVoice` under `voiceLock`) opens, limits and closes streams; the disk thread is the only writer of ring data.
-- **Disk thread:** each pass serves the slot with the least runway (buffered time ahead of its playhead), reading 1024–4096 frames from `max(written, readFloor)` up to `min(streamEnd, readFloor + RING_FRAMES)`. It never reads past what the voice will play, skips data that is already late, and discards a read whose stream was closed or reopened meanwhile. Idle, it polls every 2 ms. File readers stay in a 64-entry LRU cache.
-- **Non-realtime:** `waitForFrames()` wakes the disk thread and waits on an event the disk thread signals after each read (5 s safety timeout; it also gives up when a `ServiceLock` is wanted, so a kit swap can't stall behind it).
-- `getUnderrunCount()` — times a voice needed frames that had not arrived.
+- **Per-slot state** is atomics only: write head (stream generation | frame, published by a CAS), read floor, stream end, and a `claimed` flag. The consumer (`SampleVoice` under `voiceLock`) opens, limits and closes streams; the worker that has claimed a slot is its only writer of ring data.
+- **Disk workers:** each pass claims the unclaimed slot with the least runway (buffered time ahead of its playhead) and writes 1024–4096 host frames from `max(written, readFloor)` up to `min(streamEnd, readFloor + RING_FRAMES)`. When the file's rate differs it reads the source range those frames need (including the filter's history and look-ahead; frames outside the file read as zeros) and converts into the ring. It never writes past what the voice will play, skips data that is already late, and discards a read whose stream was closed or reopened meanwhile. Idle, a worker polls every 2 ms. Each worker has its own 64-entry reader LRU, scratch buffers and `serviceMutex`; `ServiceLock` takes all of them.
+- **Tail tier:** `realtime` during live playback, `best` when rendering non-realtime (`setTailQuality()` can force either). A realtime tail crossfades from the best tier (which made the preload) to the realtime tier over its first `SEAM_FRAMES = 1024` frames; a best tail continues the preload exactly. Realtime and non-realtime renders therefore differ slightly: below 20 kHz only by the tiers' passband ripple (measured under 1.5e-4 dB, so under 2e-5 of the signal), and above 20 kHz by how much of the band up to the lower Nyquist each tier keeps. Each is block-size invariant.
+- **Matched rates:** the slot's converter pointer is null and the read is the plain one, so nothing is added: output is bit-identical to the unconverted engine.
+- **Capacity** (Release, Ryzen 7840HS, 13-channel voices at 44.1 → 48 kHz, paced like a sound card): ~1.3% of a core per voice; one worker underruns past ~75 voices, two carry 128 voices at 1.67 cores. Matched rates: 0.12% per voice.
+- **Non-realtime:** `waitForFrames()` wakes the workers and waits on an event they signal after each read (5 s safety timeout; it also gives up when a `ServiceLock` is wanted, so a kit swap can't stall behind it).
+- `getUnderrunCount()` — times a voice needed frames that had not arrived. `getSourceFramesRead()`, `getWorkerCpuSeconds()`, `getNumConverters()` — for tests and benchmarks.
 
 ---
 
@@ -184,8 +208,8 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 | Thread | Owner | Priority | Communicates via |
 |--------|-------|----------|-----------------|
 | Audio thread | DAW / JUCE | Realtime | Renders under `voiceLock`; reads ring frames below each slot's published write head |
-| Disk thread | `SampleStreamingManager` | High | Fills rings; per-slot atomics; holds `serviceMutex` around each read |
-| Kit-load thread | `VoiceManager::loaderThread` (started by `loadKit()`) | Normal | Publishes preloads under `voiceLock`; swaps the stream pool under `ServiceLock` + `voiceLock` |
+| Disk workers (2) | `SampleStreamingManager` | High | Fill and convert rings; per-slot atomics and a `claimed` CAS; each holds its own `serviceMutex` around a read. Worker 0 also maintains the converted-sample cache, only `tryEnter`ing `voiceLock` |
+| Kit-load thread | `VoiceManager::loaderThread` (started by `loadKit()`, or by `prepareToPlay()` at a new rate) | Normal | Converts and publishes preloads under `voiceLock`; swaps the stream pool and converters under `ServiceLock` + `voiceLock` |
 | UI / message thread | JUCE message loop | Normal | `triggerNote()` for pads (under `voiceLock`); writes atomics read by audio thread; reads meter atomics |
 
 **Lock order:** `loadMutex` → `SampleStreamingManager` service lock → `voiceLock`. The audio thread takes only `voiceLock`; nothing that holds `voiceLock` takes the other two.
@@ -193,7 +217,8 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 **State ownership rules:**
 
 - `voices` vector and stream-slot consumer state in `VoiceManager` — guarded by `voiceLock` (SpinLock), so each slot has one consumer at a time
-- `currentKit` in `VoiceManager` — swapped under `voiceLock`; layer preloads are published under `voiceLock`; the old kit is freed off the audio thread after the disk thread is quiesced
+- `currentKit` in `VoiceManager` — swapped under `voiceLock`; layer preloads are published under `voiceLock`; the old kit is freed off the audio thread after the disk workers are quiesced
+- `preloadRate` in `VoiceManager` — the rate the published preloads are at, under `voiceLock`; `triggerNote()` plays only when it equals the host rate
 - All DSP parameters (`std::atomic<float/bool>`) — written by UI thread, read by audio thread
 - Peak/level meters (`std::atomic<float>` in Mixer channels, `LevelMeter.h:156`, `PeakMeter.h:174`) — written by audio thread, read by UI timer
 

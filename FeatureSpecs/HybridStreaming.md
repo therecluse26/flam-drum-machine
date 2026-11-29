@@ -14,13 +14,16 @@ Implement memory-efficient hybrid streaming system that keeps RAM usage at 50-10
 
 ## As Built (v1.0 engine)
 
-The code below this section is the original design sketch (`HybridStreamingLoader`, smart caching, FIFO queues). What shipped is simpler; it lives in `SampleStreamingManager`, `SampleVoice` and `VoiceManager` (see ARCHITECTURE.md §3–5).
+The code below this section is the original design sketch (`HybridStreamingLoader`, smart caching, FIFO queues). What shipped is simpler; it lives in `SampleStreamingManager`, `SampleRateConverter`, `ConvertedSampleCache`, `SampleVoice` and `VoiceManager` (see ARCHITECTURE.md §3–5).
 
-- **Preload:** the first 100 ms (`PRELOAD_MS`) of every layer is read into `SampleLayer::preloadBuffer` on the kit-load thread. Samples no longer than that never stream. No smart caching.
-- **Rings:** a fixed pool of per-voice read-ahead rings, one per voice slot (136), each `RING_FRAMES = 16384` frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. Memory: 64 KiB per channel per voice, so 832 KiB per voice and 110.5 MiB for a 13-channel kit, 17 MiB for stereo. Allocated once per kit width on the kit-load thread, never on the audio thread; pages are touched only by slots that stream.
-- **Disk thread:** one thread fills rings ahead of each playhead, always serving the voice with the least buffered time first, in reads of 1024–4096 frames. It reads only frames the voice will play: it stops at the sample end, and a choke, retrigger or steal lowers that end to the fade. Late frames are skipped, not queued. Readers stay open in a 64-entry LRU cache.
-- **Audio thread:** reads the preload, then ring frames below the slot's published write head. No allocation, free, blocking lock or file I/O. In realtime mode, frames that haven't arrived play as silence and the rest of the hit stays time-aligned; each shortfall increments an atomic underrun counter (`FlamEngine::getStreamUnderrunCount()`).
+- **Preload:** the first 100 ms (`PRELOAD_MS`) of every layer, in host frames, is read into `SampleLayer::preloadBuffer` on the kit-load thread. A file at another rate than the host's is converted there with the best tier. Samples no longer than that never stream. A host rate change rebuilds every preload on the same thread; the kit is silent until the rebuild publishes.
+- **Rings:** a fixed pool of per-voice read-ahead rings, one per voice slot (136), each `RING_FRAMES = 16384` host frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. Memory: 64 KiB per channel per voice, so 832 KiB per voice and 110.5 MiB for a 13-channel kit, 17 MiB for stereo. Allocated once per kit width on the kit-load thread, never on the audio thread; pages are touched only by slots that stream.
+- **Disk workers:** two threads fill rings ahead of each playhead, each claiming the voice with the least buffered time first, in writes of 1024–4096 frames. They write only frames the voice will play: they stop at the sample end, and a choke, retrigger or steal lowers that end to the fade. Late frames are skipped, not queued. Each worker keeps 64 readers open (LRU).
+- **Rate conversion:** when a file's rate differs from the host's, the worker reads the source frames a chunk needs and converts them into the ring at the host rate (polyphase windowed sinc; `realtime` tier live, `best` tier non-realtime). The converter is stateless, so the tail continues the preload sample-exactly; a realtime tail crossfades from the best tier over its first 1024 frames. Matched rates take the plain read, unchanged.
+- **Converted-sample cache:** whole converted samples for the most-hit layers (32 MiB by default, an entry at most a quarter of it), filled by worker 0 when no ring needs data. A cached hit plays from RAM and opens no stream. Only for samples at another rate; it is the only smart caching that shipped (at matched rates every hit plays its preload and streams the rest).
+- **Audio thread:** reads the preload (or the cache entry), then ring frames below the slot's published write head, and only copies with gain: no interpolation. No allocation, free, blocking lock or file I/O. In realtime mode, frames that haven't arrived play as silence and the rest of the hit stays time-aligned; each shortfall increments an atomic underrun counter (`FlamEngine::getStreamUnderrunCount()`).
 - **Non-realtime (bounce):** `FlamEngine::setNonRealtime(true)` (driven by the host's `isNonRealtime()`) makes the renderer wait for each frame, so the output is complete and identical at any block size. `flam-render` also sets offline mode, which preloads whole samples up to 30 s.
+- **Measured** (Release, Ryzen 7840HS, paced 256-frame blocks, 13-channel voices): 44.1 → 48 kHz costs ~1.3% of a core per ringing voice (64 voices: 0.89 cores; 128 voices: 1.67 cores on two workers, no underruns; one worker underruns past ~75 voices). Matched rates: 0.12% per voice. Pre-converted 48 kHz kit variants would cut the converted case to the matched figure but are not needed for default polyphony.
 
 ---
 
@@ -561,10 +564,11 @@ void SampleVoice::renderNextBlock(AudioBuffer<float>& output, int startSample, i
   - ❌ **No file I/O, no allocations, no blocking locks** (except the deliberate wait in non-realtime mode)
   - `tests/engine_streaming_test.cpp` asserts zero heap calls inside `processBlock()`
 
-- **Disk Thread:**
+- **Disk Workers:**
   - Disk I/O allowed (reading WAV files)
-  - Allocation allowed (reader cache); ring pool allocation happens on the kit-load thread
+  - Allocation allowed (reader cache, conversion scratch, cache entries); ring pool and converter tables are allocated on the kit-load thread
   - Publishes ring data with a release CAS on the slot's write head
+  - Touches the cache's published table only through `voiceLock.tryEnter()`, never waiting for the audio thread
 
 ---
 
