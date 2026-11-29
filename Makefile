@@ -2,7 +2,8 @@
         nix-configure nix-build nix-install \
         test test-unit test-golden test-determinism golden-update \
         test-pluginval test-sanitize test-all standalone \
-        flamforge run-forge
+        flamforge run-forge \
+        flam-demo demo demo-render demo-check
 
 # ---------------------------------------------------------------------------
 # Platform indirection (auto-detected)
@@ -134,6 +135,35 @@ run-forge: flamforge
 	$(RUN) "$(BUILD_DIR)/FlamForge_artefacts/$(CONFIG)/FlamForge"
 
 # ---------------------------------------------------------------------------
+# flam-demo — audition / test a kit with generated performances
+#
+#   make demo                               full demo of the default kit, live
+#   make demo KIT=path/to/kit SCENE=grooves one scene of another kit
+#   make demo-render OUT=demo.wav           offline render to WAV
+#   make demo-check KIT=path/to/kit         lint + per-piece level probe
+#   make demo ARGS='--list'                 anything else flam-demo accepts
+# ---------------------------------------------------------------------------
+
+KIT      ?= Resources/Kits/muldjord-kit
+SCENE    ?=
+OUT      ?= demo.wav
+ARGS     ?=
+DEMO_BIN  = $(BUILD_DIR)/flam-demo_artefacts/$(CONFIG)/flam-demo
+DEMO_ARGS = --kit '$(KIT)' $(if $(SCENE),--scene $(SCENE)) $(ARGS)
+
+flam-demo: configure
+	$(RUN) "cmake --build $(BUILD_DIR) --target flam-demo --parallel"
+
+demo: flam-demo
+	$(RUN) "$(DEMO_BIN) $(DEMO_ARGS)"
+
+demo-render: flam-demo
+	$(RUN) "$(DEMO_BIN) $(DEMO_ARGS) -o '$(OUT)'"
+
+demo-check: flam-demo
+	$(RUN) "$(DEMO_BIN) --kit '$(KIT)' --check $(ARGS)"
+
+# ---------------------------------------------------------------------------
 # Housekeeping / back-compat
 # ---------------------------------------------------------------------------
 
@@ -168,6 +198,11 @@ help:
 	@echo "    make run-forge        Build + launch FlamForge"
 	@echo "    make clean            Remove build/, build_sanitized/, build_verify/"
 	@echo "    make rebuild          clean + build"
+	@echo ""
+	@echo "  Kit demo harness (KIT=<kit folder|yaml>  SCENE=<ids>  ARGS='...'):"
+	@echo "    make demo             Play a generated full-kit demo live (default: all scenes)"
+	@echo "    make demo-render      Render the demo offline to OUT=demo.wav + per-scene stats"
+	@echo "    make demo-check       Lint the kit and probe every piece's level"
 	@echo ""
 	@echo "  Test (all headless, no DAW):"
 	@echo "    make test             L1+L2: unit + golden render (everyday loop)"

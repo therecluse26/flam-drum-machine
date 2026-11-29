@@ -257,6 +257,96 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # ============================================================
+# flam-demo — kit audition / test harness (CLI)
+#
+# Generates a performance that exercises a whole kit (every piece, velocity
+# layers, round-robins, chokes, grooves, tempo sweep) and plays it live,
+# renders it to WAV, or probes each piece's level.
+# Usage: flam-demo --kit <kit> [--scene grooves] [-o demo.wav | --check | --list]
+# ============================================================
+
+# Pattern generation is engine-free logic, shared with the unit tests.
+set(FLAM_DEMO_SOURCES
+    ${CMAKE_SOURCE_DIR}/Source/Demo/KitDemo.cpp)
+
+juce_add_console_app(flam-demo
+    PRODUCT_NAME "FLAM Demo")
+
+target_sources(flam-demo
+    PRIVATE
+        Source/CLI/FlamDemo.cpp
+        ${FLAM_DEMO_SOURCES}
+        ${FLAM_ENGINE_SOURCES})
+
+target_include_directories(flam-demo
+    PRIVATE
+        Source)
+
+if(YAML_CPP_FOUND)
+    target_include_directories(flam-demo PRIVATE ${YAML_CPP_INCLUDE_DIRS})
+    target_compile_definitions(flam-demo PRIVATE FLAM_YAML_SUPPORT=1)
+endif()
+
+target_compile_definitions(flam-demo
+    PRIVATE
+        JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0)
+
+# juce_audio_devices is what flam-demo adds over flam-render: live playback.
+target_link_libraries(flam-demo
+    PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_devices
+        juce::juce_audio_formats
+        juce::juce_audio_processors
+        juce::juce_core
+        juce::juce_data_structures
+        juce::juce_dsp
+        juce::juce_events
+        juce::juce_graphics
+        juce::juce_gui_basics
+        juce::juce_gui_extra
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_lto_flags
+        juce::juce_recommended_warning_flags)
+
+if(YAML_CPP_FOUND)
+    if(DEFINED YAML_CPP_FETCHED)
+        target_link_libraries(flam-demo PRIVATE yaml-cpp::yaml-cpp)
+    else()
+        target_link_libraries(flam-demo PRIVATE ${YAML_CPP_LIBRARIES})
+    endif()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(flam-demo PRIVATE JUCE_USE_PIPEWIRE=1)
+    target_link_libraries(flam-demo PRIVATE
+        ${X11_LIBRARIES}
+        ${X11_Xrandr_LIB}
+        ${X11_Xinerama_LIB}
+        ${X11_Xext_LIB}
+        ${X11_Xcursor_LIB})
+endif()
+
+# Headless smoke tests against the synthetic fixture kit: the kit check must pass
+# and an offline render must complete. No audio device is opened.
+if(BUILD_TESTING)
+    set(_flam_demo_kit "${CMAKE_SOURCE_DIR}/L1Tests/Fixtures/golden-kit")
+    add_test(
+        NAME    FlamDemo_KitCheck
+        COMMAND flam-demo --kit "${_flam_demo_kit}" --check)
+    add_test(
+        NAME    FlamDemo_OfflineRender
+        COMMAND flam-demo --kit "${_flam_demo_kit}" --stress
+                          -o "${CMAKE_BINARY_DIR}/flam-demo-smoke.wav")
+    set_tests_properties(FlamDemo_KitCheck FlamDemo_OfflineRender PROPERTIES
+        TIMEOUT 120
+        LABELS  "L2;demo")
+endif()
+
+# ============================================================
 # FlamForge — standalone kit-recording companion app (FLA-119)
 #
 # A separate gui_app executable (NOT a plugin): it owns the audio device,
