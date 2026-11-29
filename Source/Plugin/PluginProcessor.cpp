@@ -193,6 +193,15 @@ void FlamAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     kitLifecycle->requestDefaultIfIdle();
 }
 
+void FlamAudioProcessor::setNonRealtime(bool shouldBeNonRealtime) noexcept
+{
+    // Forget the measured block cadence first, so a fresh flag is trusted until the blocks show
+    // otherwise (a block running between the two lines still sees the old flag).
+    if (kitLifecycle != nullptr)
+        kitLifecycle->forgetRenderCadence();
+    AudioProcessor::setNonRealtime(shouldBeNonRealtime);
+}
+
 void FlamAudioProcessor::releaseResources()
 {
     engine.releaseResources();
@@ -226,8 +235,9 @@ void FlamAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     updateEngineParameters();
 
     // Offline render straight after a restore: wait for the kit instead of rendering silence.
-    // Real-time processing never waits; it plays whatever is loaded.
-    if (isNonRealtime() && kitLifecycle->isLoadInFlight())
+    // Real-time processing never waits; it plays whatever is loaded. A non-realtime flag whose
+    // blocks arrive at real-time pace is treated as real time (see blockRendersOffline()).
+    if (kitLifecycle->blockRendersOffline(numSamples) && kitLifecycle->isLoadInFlight())
         kitLifecycle->finishLoadForOfflineRender();
 
     // Process audio through the engine (renders voices to multi-channel internal buffer)

@@ -39,6 +39,11 @@ public:
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
+    /** The host's render mode. A non-realtime block may wait for a kit still loading; that
+        wait is skipped when the blocks arrive at real-time pace despite the flag (a host that
+        left it set after a bounce), so a real-time callback does not stall. */
+    void setNonRealtime(bool shouldBeNonRealtime) noexcept override;
+
 #ifndef JucePlugin_PreferredChannelConfigurations
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
 #endif

@@ -19,7 +19,9 @@
 #include "Formats/FlamKitLoader.h"
 #include "MixerTestValues.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <thread>
 
 using namespace flam;
@@ -809,6 +811,118 @@ TEST_CASE("An offline render that gives up on the kit says so", "[plugin][state]
     offline.loadKit(kitFile);
     REQUIRE(offline.waitForKitLoad(kLoadTimeoutMs));
     CHECK(offline.getKitSnapshot().warning.isEmpty());
+}
+
+// Renders `audioMs` of audio in blocks arriving the way a real-time device callback sends them
+// (one per block duration), or back to back like an offline render. Returns the longest block.
+double renderFor(FlamAudioProcessor& p, double audioMs, bool realtimePace)
+{
+    using Ms = std::chrono::duration<double, std::milli>;
+    const Ms blockDuration(1000.0 * kBlockSize / kSampleRate);
+    auto next = std::chrono::steady_clock::now();
+    double longest = 0.0;
+    for (double rendered = 0.0; rendered < audioMs; rendered += blockDuration.count())
+    {
+        if (realtimePace)
+            std::this_thread::sleep_until(next);
+        const auto started = juce::Time::getMillisecondCounterHiRes();
+        renderBlock(p, false);
+        longest = std::max(longest, juce::Time::getMillisecondCounterHiRes() - started);
+        next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(blockDuration);
+    }
+    return longest;
+}
+
+double timedBlock(FlamAudioProcessor& p)
+{
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    renderBlock(p, true);
+    return juce::Time::getMillisecondCounterHiRes() - started;
+}
+
+TEST_CASE("A stale non-realtime flag never makes a real-time block wait for a kit", "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto kitA = writeKit(scratch.root, "kit-a", "Kit A", 2);
+    const auto kitB = writeKit(scratch.root, "kit-b", "Kit B", 4);
+    const auto sessionB = makeSession(kitB, 4);
+
+    // Restores can be held in the worker (it asks for the search roots first).
+    std::atomic<bool> hold { false };
+    juce::WaitableEvent entered, release;
+    FlamAudioProcessor p;
+    p.setKitLocations({ [] { return juce::File(); },
+                        [&] {
+                            if (hold.load())
+                            {
+                                entered.signal();
+                                release.wait(kLoadTimeoutMs);
+                            }
+                            return juce::Array<juce::File>();
+                        } });
+    prepare(p);
+    p.setNonRealtime(true);  // a bounce earlier; the host never cleared the flag
+    loadAndWait(p, kitA);
+
+    auto releaseAfter = [&](int ms) {
+        return std::thread([&release, ms] {
+            juce::Thread::sleep(ms);
+            release.signal();
+        });
+    };
+
+    // Real-time playback with the flag still set: once the blocks show real-time pace, a block
+    // never waits for a kit request in flight.
+    renderFor(p, 1300.0, true);
+    hold.store(true);
+    restore(p, sessionB);
+    REQUIRE(entered.wait(kLoadTimeoutMs));
+    CHECK(timedBlock(p) < 100.0);
+    CHECK(p.getKitSnapshot().status == KitStatus::Loading);
+
+    // ...and the worker applies the kit without holding up the blocks still coming.
+    {
+        std::atomic<double> longest { 0.0 };
+        std::thread audio([&] { longest.store(renderFor(p, 600.0, true)); });
+        juce::Thread::sleep(100);
+        release.signal();
+        REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+        audio.join();
+        CHECK(longest.load() < 100.0);
+    }
+    CHECK(p.getKitSnapshot().file == kitB);
+    checkSessionRestored(p, 4);
+
+    // The host declares an offline render again: the flag is trusted, and the block waits.
+    p.setNonRealtime(true);
+    restore(p, sessionB);
+    REQUIRE(entered.wait(kLoadTimeoutMs));
+    {
+        auto releaser = releaseAfter(150);
+        CHECK(timedBlock(p) >= 100.0);
+        releaser.join();
+    }
+    CHECK(p.getKitSnapshot().status == KitStatus::Loaded);
+
+    // An offline render running faster than real time keeps waiting for kits mid-render.
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    renderFor(p, 1300.0, false);
+    const auto pace = (juce::Time::getMillisecondCounterHiRes() - started) / 1300.0;
+    restore(p, sessionB);
+    REQUIRE(entered.wait(kLoadTimeoutMs));
+    {
+        auto releaser = releaseAfter(150);
+        const auto waited = timedBlock(p);
+        releaser.join();
+        if (pace < 0.5)
+            CHECK(waited >= 100.0);
+        else
+            WARN("offline blocks rendered at " << pace << "x real time here; mid-render wait not checked");
+    }
+    hold.store(false);
+    REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+    CHECK(p.getKitSnapshot().status == KitStatus::Loaded);
 }
 
 TEST_CASE("Kit changes are broadcast to listeners", "[plugin][state]")

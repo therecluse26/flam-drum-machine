@@ -307,7 +307,51 @@ void Lifecycle::prepareMixer(double sampleRate, int blockSize)
     const std::lock_guard<std::mutex> configLock(mixerConfigMutex);
     preparedSampleRate = sampleRate;
     preparedBlockSize = blockSize;
+    blockSampleRate.store(sampleRate, std::memory_order_relaxed);
     processor.perChannelMixer->prepareToPlay(sampleRate, blockSize);
+}
+
+// ============================================================================
+// Render cadence
+
+void Lifecycle::forgetRenderCadence() noexcept
+{
+    if (cadenceEpoch.fetch_add(1, std::memory_order_acq_rel) + 1 == 0)
+        cadenceEpoch.fetch_add(1, std::memory_order_acq_rel);  // 0 means "no epoch"
+}
+
+bool Lifecycle::isRealtimePaced() const noexcept
+{
+    const auto paced = realtimePacedEpoch.load(std::memory_order_acquire);
+    return paced != 0 && paced == cadenceEpoch.load(std::memory_order_acquire);
+}
+
+bool Lifecycle::blockRendersOffline(int numSamples) noexcept
+{
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const auto epoch = cadenceEpoch.load(std::memory_order_acquire);
+
+    if (epoch != windowEpoch || now - lastBlockMs > cadencePauseMs)
+    {
+        // A new render mode, the first block, or processing resumed after a pause: measure
+        // afresh. A verdict outlives a pause, so a stale flag stays recognised on resume.
+        windowEpoch = epoch;
+        windowStartMs = now;
+        windowAudioMs = 0.0;
+    }
+    else if (windowAudioMs >= cadenceWindowMs)
+    {
+        const bool realtimePace = now - windowStartMs >= realtimePaceRatio * windowAudioMs;
+        realtimePacedEpoch.store(realtimePace ? epoch : 0u, std::memory_order_release);
+        windowStartMs = now;
+        windowAudioMs = 0.0;
+    }
+    lastBlockMs = now;
+
+    const double rate = blockSampleRate.load(std::memory_order_relaxed);
+    windowAudioMs += 1000.0 * numSamples / (rate > 0.0 ? rate : 44100.0);
+
+    return rendersOffline();
 }
 
 void Lifecycle::finishLoadForOfflineRender()
@@ -723,7 +767,8 @@ void Lifecycle::finish(juce::uint32 generation, Outcome outcome)
     // The mixer must not be rebuilt while processBlock runs. In real-time mode suspend
     // processing (the host renders silence for the few blocks this takes) rather than hold the
     // callback lock and stall the audio thread. In offline mode hold the lock instead: the
-    // render thread just waits, and no block is silenced.
+    // render thread just waits, and no block is silenced. A non-realtime flag whose blocks
+    // arrive at real-time pace counts as real time (rendersOffline()).
     //
     // Never block on the callback lock, though: an offline processBlock holds it while it
     // waits for the newest request (a newer load, or the variant switch a commit started),
@@ -748,7 +793,7 @@ void Lifecycle::finish(juce::uint32 generation, Outcome outcome)
     bool wasSuspended = false;
     if (callbackLock.has_value())
     {
-        if (processor.isNonRealtime())
+        if (rendersOffline())
         {
             reconfigure(generation);
         }

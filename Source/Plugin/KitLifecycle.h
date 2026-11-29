@@ -88,6 +88,20 @@ public:
     /** Lock-free check for processBlock. */
     bool isLoadInFlight() const noexcept { return loadInFlight.load(std::memory_order_acquire); }
 
+    /**
+     * processBlock, every block (audio thread; lock-free, no allocation): does this block render
+     * offline, so that it may wait for a kit request in flight (finishLoadForOfflineRender())?
+     * That is the host's non-realtime flag, unless the blocks have been arriving at real-time
+     * pace since the host last set it. AU hosts set the flag through a property that can stay
+     * set after a bounce, and a real-time callback must not sit in a long wait.
+     */
+    bool blockRendersOffline(int numSamples) noexcept;
+
+    /** The host is about to (re)declare its render mode (AudioProcessor::setNonRealtime()):
+        forget the block cadence, so the new flag is trusted until blocks show otherwise. Any
+        thread. */
+    void forgetRenderCadence() noexcept;
+
     /** Non-realtime processBlock only (caller holds the callback lock): wait for the in-flight
         request's outcome and apply it inline, so the block renders with the restored kit and
         mixer instead of silence. */
@@ -208,6 +222,27 @@ private:
     std::atomic<bool> loadInFlight{false};
     std::atomic<bool> exitRequested{false};
     std::atomic<int> offlineWaitMs{offlineWaitTimeoutMs};
+
+    // Render cadence (blockRendersOffline()). A window of cadenceWindowMs of audio is compared
+    // with the wall time its blocks took; real time takes as long as the audio lasts (bursts
+    // of a host that renders ahead average out over the window), an offline render runs as fast
+    // as it can. The verdict holds for the epoch it was measured in; forgetRenderCadence()
+    // starts a new epoch. The window fields are audio-thread only (blocks never overlap).
+    static constexpr double cadenceWindowMs = 1000.0;
+    static constexpr double cadencePauseMs = 1000.0;     // a longer gap restarts the window
+    static constexpr double realtimePaceRatio = 0.8;     // wall time / audio time
+    std::atomic<juce::uint32> cadenceEpoch{1};
+    std::atomic<juce::uint32> realtimePacedEpoch{0};     // epoch shown to run at real-time pace
+    std::atomic<double> blockSampleRate{0.0};            // prepareMixer()'s rate
+    juce::uint32 windowEpoch = 0;
+    double windowStartMs = 0.0;
+    double windowAudioMs = 0.0;
+    double lastBlockMs = 0.0;
+
+    bool isRealtimePaced() const noexcept;
+    // Offline for the worker's purposes: may the mixer be rebuilt under the callback lock (the
+    // render thread just waits), or must processing be suspended (real time)?
+    bool rendersOffline() const noexcept { return processor.isNonRealtime() && !isRealtimePaced(); }
 
     // Worker-thread only: the kit the engine currently holds, so restoring a session that uses
     // the already-loaded kit re-applies the mixer without reloading samples.
