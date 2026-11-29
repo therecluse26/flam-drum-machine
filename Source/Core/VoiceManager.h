@@ -21,6 +21,7 @@ struct SampleLayer;
 struct Articulation;
 class SampleVoice;
 class SampleStreamingManager;
+struct ConverterBank;
 
 /**
  * Voice allocation, choke groups, round-robin and kit lifetime.
@@ -29,6 +30,11 @@ class SampleStreamingManager;
  * on the message thread (UI pads). Both take voiceLock, so voices and stream slots only
  * ever have one consumer at a time. Lock order: loadMutex -> streamer service lock ->
  * voiceLock. Neither the audio thread nor anything holding voiceLock takes the other two.
+ *
+ * Sample rates: preloads are converted to the host rate when the kit loads (the disk
+ * workers convert the streamed rest), so a voice only copies. A prepareToPlay at another
+ * rate rebuilds the preloads on the kit-load worker; until that publishes, triggerNote
+ * starts nothing, so nothing plays at the wrong pitch.
  */
 class VoiceManager
 {
@@ -42,9 +48,12 @@ public:
     static constexpr int FADE_OVERFLOW_SLOTS = 8;
     static constexpr int TOTAL_VOICE_SLOTS   = MAX_VOICES + FADE_OVERFLOW_SLOTS;
 
-    VoiceManager();
+    /** numDiskWorkers: disk threads that fill the stream rings (0 = the default). */
+    explicit VoiceManager(int numDiskWorkers = 0);
     ~VoiceManager();
 
+    /** Not real-time safe: at a new rate it cancels any kit load, silences every voice
+     *  and starts rebuilding the preloads in the background. */
     void prepareToPlay(double sampleRate, int samplesPerBlock);
     void releaseResources();
 
@@ -79,12 +88,13 @@ public:
 
     /** Offline mode: the kit loader reads whole samples (up to 30 s) into RAM, and
      *  rendering is non-realtime. Set before loadKit(). */
-    void setOfflineMode(bool offline) { offlineMode.store(offline); }
+    void setOfflineMode(bool offline);
     bool isOfflineMode() const { return offlineMode.load(); }
 
     /** Non-realtime rendering (offline bounce): the renderer waits for streamed data
-     *  instead of playing silence, so output is complete and deterministic. */
-    void setNonRealtime(bool shouldBeNonRealtime) noexcept { nonRealtime.store(shouldBeNonRealtime); }
+     *  instead of playing silence, so output is complete and deterministic, and streamed
+     *  tails are converted with the best tier. Real-time safe. */
+    void setNonRealtime(bool shouldBeNonRealtime) noexcept;
     /** True when rendering waits for the disk: setNonRealtime(true) or offline mode. */
     bool isNonRealtime() const noexcept { return nonRealtime.load() || offlineMode.load(); }
 
@@ -93,6 +103,13 @@ public:
     /** Bytes reserved for the per-voice stream rings (0 when the kit needs none). */
     size_t getStreamPoolBytes() const noexcept;
     int getStreamPoolChannels() const noexcept;
+
+    /** Disk side: rings, disk workers, converters and the converted-sample cache
+     *  (diagnostics and tests). */
+    SampleStreamingManager& getStreamingManager() const noexcept { return *streamingManager; }
+
+    /** The host rate the published preloads are at; 0 while a rebuild is pending. */
+    double getPreloadRate() const;
 
     /** Returns false while the background preload thread is still running. */
     bool isKitLoaded() const { return !isKitLoading.load(); }
@@ -125,9 +142,12 @@ private:
     std::atomic<bool> abortLoad{false};
     std::mutex loadMutex;
 
+    // Declared before streamingManager: its cache and disk workers use it until they stop.
+    juce::SpinLock voiceLock;
+
     std::unique_ptr<DrumKit> currentKit;
-    // Declared after currentKit so it is destroyed first: the disk thread stops before the
-    // kit whose files it reads goes away.
+    // Declared after currentKit so it is destroyed first: the disk workers stop before the
+    // kit whose files they read goes away.
     std::unique_ptr<SampleStreamingManager> streamingManager;
 
     std::atomic<int> maxActiveVoices{64};
@@ -179,10 +199,9 @@ private:
 
     std::array<RecentSampleHistory, 128> recentSamples;  // One per MIDI note
 
-    double sampleRate{44100.0};
+    double sampleRate{44100.0};   // written under loadMutex and voiceLock
     int blockSize{512};
-
-    juce::SpinLock voiceLock;
+    double preloadRate{0.0};      // voiceLock: the rate the published preloads are at
 
     // Gain scratch for SampleVoice rendering (SampleVoice::RENDER_CHUNK floats). One is
     // enough: rendering is serialised by voiceLock.
@@ -196,11 +215,16 @@ private:
     // voiceLock (the worker takes voiceLock to publish → would deadlock).
     void stopBackgroundLoad();
 
-    /** Loader thread body: read preloads, size the stream pool, publish the layers. */
-    void loadSamples(bool offline);
-    /** Allocates the stream pool for `numChannels` ring channels (kit-load thread). */
-    void configureStreamPool(int numChannels);
-    /** Waits until the disk thread can no longer touch `kit`, then destroys it. */
+    /** Loader thread body: read and convert the preloads to targetRate, install the
+     *  stream pool and converters, publish the layers. A rebuild (rate change) keeps the
+     *  kit silent until every layer is published, and drops a layer it can't convert. */
+    void loadSamples(bool offline, double targetRate, bool rebuild);
+    /** Installs a stream pool for `numChannels` ring channels and the converters (kit-load
+     *  thread). `playableRate` becomes the preload rate (0: not playable yet). */
+    void installStreaming(int numChannels, std::unique_ptr<const ConverterBank> converters,
+                          double playableRate);
+    /** Waits until the disk workers can no longer touch `kit` or the converted cache, then
+     *  destroys the kit and empties the cache. Caller has unpublished the cache. */
     void retireKit(std::unique_ptr<DrumKit> kit);
 
     // voiceLock held:

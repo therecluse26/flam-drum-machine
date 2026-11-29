@@ -44,6 +44,7 @@ void SampleVoice::reset()
         streamer->closeStream(streamSlot);
     streaming = false;
     ringChannels = 0;
+    releaseCacheEntry();
 
     active.store(false, std::memory_order_release);
     currentLayer = nullptr;
@@ -68,6 +69,15 @@ void SampleVoice::finish()
     if (streaming && streamer != nullptr)
         streamer->closeStream(streamSlot);
     streaming = false;
+    releaseCacheEntry();
+    preload = nullptr;   // may have been the cache entry, which can be freed from now on
+}
+
+void SampleVoice::releaseCacheEntry() noexcept
+{
+    if (cacheEntry != nullptr && streamer != nullptr)
+        streamer->getCache().release(cacheEntry);
+    cacheEntry = nullptr;
 }
 
 void SampleVoice::startNote(const SampleLayer& layer, float noteVelocity, int delay)
@@ -80,41 +90,43 @@ void SampleVoice::startNote(const SampleLayer& layer, float noteVelocity, int de
     currentLayer = &layer;
     preload = layer.preloadBuffer.get();
     numChannels = preload->getNumChannels();
-    totalFrames = layer.totalSampleLength > 0 ? layer.totalSampleLength
+
+    // The file's length in host frames: every frame whose time falls inside it. The voice
+    // ends there; the converter's ring-out past the file's last frame is not played.
+    const auto ratio = RateRatio::between(layer.sourceSampleRate, targetSampleRate);
+    totalFrames = layer.totalSampleLength > 0 ? ratio.targetLengthOf(layer.totalSampleLength)
                                               : static_cast<juce::int64>(preload->getNumSamples());
     preloadFrames = juce::jmin(static_cast<juce::int64>(preload->getNumSamples()), totalFrames);
-
-    rate = (layer.sourceSampleRate > 0.0 && targetSampleRate > 0.0)
-         ? layer.sourceSampleRate / targetSampleRate : 1.0;
-    unityRate = juce::exactlyEqual(rate, 1.0);
 
     velocity = noteVelocity;
     gain = layer.gain;
     startDelay = juce::jmax(0, delay);
 
-    // Host frame at which the source runs out: the first h with h * rate >= frames.
-    auto hostFramesFor = [this](juce::int64 sourceFrames)
-    {
-        if (unityRate)
-            return sourceFrames;
-        auto h = static_cast<juce::int64>(std::ceil(static_cast<double>(sourceFrames) / rate));
-        while (h > 0 && static_cast<double>(h - 1) * rate >= static_cast<double>(sourceFrames))
-            --h;
-        while (static_cast<double>(h) * rate < static_cast<double>(sourceFrames))
-            ++h;
-        return h;
-    };
-
-    sampleEndHostFrame = hostFramesFor(totalFrames);
+    sampleEndHostFrame = totalFrames;
 
     if (totalFrames > preloadFrames)
     {
-        ringChannels = streamer != nullptr ? juce::jmin(numChannels, streamer->getPoolChannels()) : 0;
-        streaming = ringChannels > 0
-                 && streamer->openStream(streamSlot, layer, preloadFrames, totalFrames, ringChannels, rate);
+        // A converted sample may be cached whole: play it from RAM, no stream. (Every hit
+        // counts towards caching it.)
+        if (!ratio.isUnity() && streamer != nullptr)
+        {
+            cacheEntry = streamer->getCache().acquire(layer, layer.sourceSampleRate, totalFrames, numChannels);
+            if (cacheEntry != nullptr)
+            {
+                preload = &cacheEntry->audio;
+                preloadFrames = totalFrames;
+            }
+        }
 
-        if (!streaming)
-            sampleEndHostFrame = hostFramesFor(preloadFrames);   // no ring: play what's in RAM
+        if (cacheEntry == nullptr)
+        {
+            ringChannels = streamer != nullptr ? juce::jmin(numChannels, streamer->getPoolChannels()) : 0;
+            streaming = ringChannels > 0
+                     && streamer->openStream(streamSlot, layer, preloadFrames, totalFrames, ringChannels);
+
+            if (!streaming)
+                sampleEndHostFrame = preloadFrames;   // no ring: play what's in RAM
+        }
     }
     endHostFrame = sampleEndHostFrame;
 
@@ -163,23 +175,7 @@ void SampleVoice::updatePlaybackEnd()
     endHostFrame = juce::jmin(sampleEndHostFrame, releaseEndHostFrame, fadeEndHostFrame);
 
     if (streaming)
-        streamer->setStreamEnd(streamSlot, sourceFramesNeededBefore(endHostFrame));
-}
-
-juce::int64 SampleVoice::sourceFrameFloor(juce::int64 hostFrame) const noexcept
-{
-    return unityRate ? hostFrame
-                     : static_cast<juce::int64>(static_cast<double>(hostFrame) * rate);
-}
-
-juce::int64 SampleVoice::sourceFramesNeededBefore(juce::int64 hostFrame) const noexcept
-{
-    if (unityRate)
-        return juce::jmin(hostFrame, totalFrames);
-    if (hostFrame <= 0)
-        return 0;
-    // Interpolation reads frame floor(pos) and the one after it.
-    return juce::jmin(totalFrames, sourceFrameFloor(hostFrame - 1) + 2);
+        streamer->setStreamEnd(streamSlot, endHostFrame);
 }
 
 void SampleVoice::setEnvelopeParameters(float attack, float hold, float decay,
@@ -213,31 +209,23 @@ void SampleVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
     }
 
     const int numOut = juce::jmin(outputBuffer.getNumChannels(), numChannels);
-
-    // Keep each step's source span well inside one ring, whatever the rate.
-    const int maxStep = unityRate
-        ? RENDER_CHUNK
-        : juce::jlimit(1, RENDER_CHUNK,
-                       static_cast<int>((SampleStreamingManager::RING_FRAMES / 2) / juce::jmax(1.0, rate)));
+    static_assert(RENDER_CHUNK <= SampleStreamingManager::RING_FRAMES / 2, "a step must fit in a ring");
 
     while (numSamples > 0)
     {
-        const int step = juce::jmin(numSamples, maxStep);
+        const int step = juce::jmin(numSamples, RENDER_CHUNK);
         bool finished = false;
         const int frames = computeGains(context.gainScratch, step, finished);
 
         if (frames > 0)
         {
-            if (unityRate)
-                mixDirect(outputBuffer, numOut, startSample, frames, context);
-            else
-                mixInterpolated(outputBuffer, numOut, startSample, frames, context);
+            mix(outputBuffer, numOut, startSample, frames, context);
 
             hostPos += frames;
             age += frames;
 
             if (streaming)
-                streamer->setReadPosition(streamSlot, juce::jmax(preloadFrames, sourceFrameFloor(hostPos)));
+                streamer->setReadPosition(streamSlot, juce::jmax(preloadFrames, hostPos));
         }
 
         if (finished)
@@ -298,7 +286,7 @@ int SampleVoice::computeGains(float* gains, int n, bool& finished)
     return frames;
 }
 
-juce::int64 SampleVoice::availableSourceEnd(juce::int64 frameEnd, const RenderContext& context)
+juce::int64 SampleVoice::availableEnd(juce::int64 frameEnd, const RenderContext& context)
 {
     if (!streaming)
         return preloadFrames;
@@ -310,8 +298,8 @@ juce::int64 SampleVoice::availableSourceEnd(juce::int64 frameEnd, const RenderCo
     return juce::jmax(preloadFrames, available);
 }
 
-void SampleVoice::mixDirect(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
-                            const RenderContext& context)
+void SampleVoice::mix(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
+                      const RenderContext& context)
 {
     using FVO = juce::FloatVectorOperations;
     const float* gains = context.gainScratch;
@@ -333,7 +321,7 @@ void SampleVoice::mixDirect(juce::AudioBuffer<float>& out, int numOut, int outSt
     if (ringFirst >= end)
         return;
 
-    const juce::int64 ringEnd = juce::jmin(end, availableSourceEnd(end, context));
+    const juce::int64 ringEnd = juce::jmin(end, availableEnd(end, context));
     const int numRing = juce::jmin(numOut, ringChannels);
 
     for (juce::int64 frame = ringFirst; frame < ringEnd;)
@@ -347,45 +335,6 @@ void SampleVoice::mixDirect(juce::AudioBuffer<float>& out, int numOut, int outSt
             FVO::addWithMultiply(out.getWritePointer(ch, outStart + offset),
                                  streamer->getRingChannel(streamSlot, ch) + index, gains + offset, count);
         frame += count;
-    }
-}
-
-void SampleVoice::mixInterpolated(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
-                                  const RenderContext& context)
-{
-    // The only sample-rate conversion in the engine: linear interpolation at
-    // pos = hostFrame * rate. Replaced when kits are resampled at load / on the disk thread.
-    const float* gains = context.gainScratch;
-    const juce::int64 needEnd = sourceFramesNeededBefore(hostPos + n);
-    const juce::int64 available = needEnd > preloadFrames ? availableSourceEnd(needEnd, context)
-                                                          : preloadFrames;
-    const int numRing = juce::jmin(numOut, ringChannels);
-
-    for (int ch = 0; ch < numOut; ++ch)
-    {
-        float* dest = out.getWritePointer(ch, outStart);
-        const float* head = preload->getReadPointer(ch);
-        const float* ring = ch < numRing ? streamer->getRingChannel(streamSlot, ch) : nullptr;
-
-        auto frameAt = [&](juce::int64 f)
-        {
-            if (f < preloadFrames)
-                return head[f];
-            if (ring != nullptr && f < available)
-                return ring[SampleStreamingManager::ringIndex(f)];
-            return 0.0f;   // late or missing: silence
-        };
-
-        for (int i = 0; i < n; ++i)
-        {
-            const double pos = static_cast<double>(hostPos + i) * rate;
-            const auto f0 = static_cast<juce::int64>(pos);
-            const auto f1 = juce::jmin(f0 + 1, totalFrames - 1);
-            const float frac = static_cast<float>(pos - static_cast<double>(f0));
-            const float s0 = frameAt(f0);
-            const float s1 = frameAt(f1);
-            dest[i] += (s0 + frac * (s1 - s0)) * gains[i];
-        }
     }
 }
 

@@ -4,18 +4,57 @@
 
 #include "VoiceManager.h"
 #include <limits>
+#include <optional>
 #include "SampleVoice.h"
 #include "SampleStreamingManager.h"
+#include "SampleRateConverter.h"
 #include "../Formats/FlamKitLoader.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 
 namespace flam {
 
-VoiceManager::VoiceManager()
+namespace {
+
+constexpr int PRELOAD_CONVERT_CHUNK = 16384;   // host frames per conversion step at load
+constexpr double OFFLINE_PRELOAD_SECONDS = 30.0;
+
+/** Host frames [0, dest length) of the reader's file, converted. The filter's history
+ *  before frame 0 and its ring-out after the last frame read as silence. */
+bool readConverted(juce::AudioFormatReader& reader, const SampleRateConverter& converter,
+                   juce::AudioBuffer<float>& dest, std::vector<float>& scratch)
+{
+    const int numChannels = dest.getNumChannels();
+    std::vector<float*> source(static_cast<size_t>(numChannels)), out(static_cast<size_t>(numChannels));
+
+    for (int start = 0; start < dest.getNumSamples(); start += PRELOAD_CONVERT_CHUNK)
+    {
+        const int count = juce::jmin(PRELOAD_CONVERT_CHUNK, dest.getNumSamples() - start);
+        const auto range = converter.getSourceRange(start, count);
+        const auto length = static_cast<size_t>(range.getLength());
+
+        scratch.resize(static_cast<size_t>(numChannels) * length);
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            source[static_cast<size_t>(ch)] = scratch.data() + static_cast<size_t>(ch) * length;
+            out[static_cast<size_t>(ch)] = dest.getWritePointer(ch, start);
+        }
+
+        if (!reader.read(source.data(), numChannels, range.getStart(), static_cast<int>(length)))
+            return false;
+        converter.process(source.data(), range.getStart(), numChannels, start, count, out.data());
+    }
+    return true;
+}
+
+} // namespace
+
+VoiceManager::VoiceManager(int numDiskWorkers)
 {
     // One stream slot per SampleVoice, bound for life: a stolen voice keeps its ring
-    // when it moves to a fade-overflow slot.
-    streamingManager = std::make_unique<SampleStreamingManager>(TOTAL_VOICE_SLOTS);
+    // when it moves to a fade-overflow slot. voiceLock is the cache's consumer lock.
+    streamingManager = std::make_unique<SampleStreamingManager>(
+        TOTAL_VOICE_SLOTS, voiceLock,
+        numDiskWorkers > 0 ? numDiskWorkers : SampleStreamingManager::DEFAULT_DISK_WORKERS);
 
     // TOTAL_VOICE_SLOTS = MAX_VOICES + FADE_OVERFLOW_SLOTS.
     // Slots [0, maxActiveVoices) serve new notes; slots [maxActiveVoices, TOTAL)
@@ -40,21 +79,50 @@ VoiceManager::~VoiceManager()
 
 void VoiceManager::prepareToPlay(double newSampleRate, int samplesPerBlock)
 {
-    sampleRate = newSampleRate;
-    blockSize = samplesPerBlock;
+    const std::lock_guard<std::mutex> loadGuard(loadMutex);
+
+    // The preloads (and cached conversions) are at the old rate: cancel any load that
+    // targets it, and rebuild below. Same rate: nothing to redo.
+    const bool rateChanged = RateRatio::rateKey(newSampleRate) != RateRatio::rateKey(sampleRate);
+    if (rateChanged)
+        stopBackgroundLoad();
 
     {
-        const juce::SpinLock::ScopedLockType lock(voiceLock);
-        for (auto& voice : voices)
+        std::optional<SampleStreamingManager::ServiceLock> service;   // workers idle
+        if (rateChanged)
+            service.emplace(*streamingManager);
+
         {
-            voice.sampleVoice->prepareToPlay(newSampleRate, samplesPerBlock);
-            voice.isActive = false;
-            voice.midiNote = -1;
-            voice.chokeGroup = -1;
+            const juce::SpinLock::ScopedLockType lock(voiceLock);
+            sampleRate = newSampleRate;
+            blockSize = samplesPerBlock;
+            for (auto& voice : voices)
+            {
+                voice.sampleVoice->prepareToPlay(newSampleRate, samplesPerBlock);   // closes its stream
+                voice.isActive = false;
+                voice.midiNote = -1;
+                voice.chokeGroup = -1;
+            }
+
+            if (rateChanged)
+            {
+                preloadRate = 0.0;   // triggerNote starts nothing until the rebuild publishes
+                streamingManager->getCache().unpublishAll();
+            }
         }
+
+        if (rateChanged)
+            streamingManager->getCache().reset();   // nothing can acquire an entry any more
     }
 
     streamingManager->prepareToPlay(newSampleRate, samplesPerBlock);
+
+    if (rateChanged && currentKit)
+    {
+        isKitLoading.store(true);
+        const bool offline = offlineMode.load();
+        loaderThread = std::thread([this, offline, newSampleRate] { loadSamples(offline, newSampleRate, true); });
+    }
 }
 
 void VoiceManager::releaseResources()
@@ -64,8 +132,9 @@ void VoiceManager::releaseResources()
     // audio settings — and the host calls prepareToPlay() again immediately afterward,
     // expecting the plugin to keep working. Discarding currentKit silenced all playback
     // until an app restart (which reloaded the last kit). Kit teardown belongs in
-    // clearKit()/loadKit()/the destructor, not in the device lifecycle. preloadBuffers live
-    // on the kit and are sample-rate-independent, so they remain valid across a reconfigure.
+    // clearKit()/loadKit()/the destructor, not in the device lifecycle. The preloadBuffers
+    // stay at the rate they were converted to: a prepareToPlay at the same rate reuses them,
+    // one at another rate rebuilds them.
     {
         const juce::SpinLock::ScopedLockType lock(voiceLock);
         silenceAllVoices();
@@ -112,7 +181,8 @@ void VoiceManager::triggerNote(int midiNote, float velocity, int sampleOffset)
 {
     const juce::SpinLock::ScopedLockType lock(voiceLock);
 
-    if (!currentKit)
+    // Preloads at another rate (a rebuild is pending) would play at the wrong pitch.
+    if (!currentKit || RateRatio::rateKey(preloadRate) != RateRatio::rateKey(sampleRate))
         return;
 
     // Find the drum piece for this MIDI note
@@ -242,6 +312,8 @@ void VoiceManager::loadKit(std::unique_ptr<DrumKit> kit)
         silenceAllVoices();               // no voice may point into the old kit
         oldKit = std::move(currentKit);
         currentKit = std::move(kit);
+        preloadRate = 0.0;                // playable once the loader installs the converters
+        streamingManager->getCache().unpublishAll();
         for (auto& history : recentSamples)
             history.clear();
 
@@ -257,10 +329,11 @@ void VoiceManager::loadKit(std::unique_ptr<DrumKit> kit)
 
     // Owned + joinable (see stopBackgroundLoad) — replaces the old detached juce::Thread::launch.
     const bool offline = offlineMode.load();
-    loaderThread = std::thread([this, offline] { loadSamples(offline); });
+    const double targetRate = sampleRate;   // loadMutex held: prepareToPlay can't change it
+    loaderThread = std::thread([this, offline, targetRate] { loadSamples(offline, targetRate, false); });
 }
 
-void VoiceManager::loadSamples(bool offline)
+void VoiceManager::loadSamples(bool offline, double targetRate, bool rebuild)
 {
     juce::AudioFormatManager formatManager;
     formatManager.registerBasicFormats();
@@ -284,7 +357,7 @@ void VoiceManager::loadSamples(bool offline)
     struct StagedLayer
     {
         SampleLayer* layer;
-        std::shared_ptr<juce::AudioBuffer<float>> preload;
+        std::shared_ptr<juce::AudioBuffer<float>> preload;   // null: drop the layer's preload
         double sampleRate;
         juce::int64 length;
     };
@@ -292,52 +365,99 @@ void VoiceManager::loadSamples(bool offline)
     staged.reserve(layersToLoad.size());
     int ringChannels = 0;   // widest sample that outlasts its preload
 
+    // One converter pair per source rate that differs from the host's.
+    auto converters = std::make_unique<ConverterBank>();
+    converters->targetRate = targetRate;
+    std::vector<float> scratch;
+
     for (auto* layer : layersToLoad)
     {
-        // Bail promptly if a newer loadKit()/clearKit()/destructor asked us to stop —
-        // keeps their join() fast (worst case: one in-flight preload read).
+        // Bail promptly if a newer loadKit()/clearKit()/prepareToPlay()/destructor asked us
+        // to stop — keeps their join() fast (worst case: one in-flight preload read).
         if (abortLoad.load())
         {
             isKitLoading.store(false);
             return;
         }
 
+        // A rebuild must not leave a preload at the old rate behind.
+        auto drop = [&]
+        {
+            if (rebuild)
+                staged.push_back({ layer, nullptr, layer->sourceSampleRate, layer->totalSampleLength });
+        };
+
         if (!layer->sampleFile.existsAsFile())
+        {
+            drop();
             continue;
+        }
 
         std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(layer->sampleFile));
         if (!reader)
+        {
+            drop();
             continue;
+        }
 
         const auto totalLength = reader->lengthInSamples;
         const int numChannels = static_cast<int>(reader->numChannels);
         const double srcSampleRate = reader->sampleRate;
+        const auto ratio = RateRatio::between(srcSampleRate, targetRate);
+        const auto hostLength = ratio.targetLengthOf(totalLength);
 
         // Real-time: the first PRELOAD_MS (100 ms) — it covers the attack while the disk
-        // thread fills the voice's ring. Offline: the whole sample, capped at 30 s; the
-        // ring streams anything longer.
-        const int preloadSamples = offline
-            ? static_cast<int>(juce::jmin(totalLength, static_cast<juce::int64>(srcSampleRate * 30.0)))
-            : SampleStreamingManager::getPreloadSamples(srcSampleRate);
-        const int actualPreloadSize = static_cast<int>(juce::jmin(static_cast<juce::int64>(preloadSamples), totalLength));
+        // workers fill the voice's ring. Offline: the whole sample, capped at 30 s; the
+        // ring streams anything longer. Host frames.
+        const auto preloadLimit = offline
+            ? static_cast<juce::int64>(targetRate * OFFLINE_PRELOAD_SECONDS)
+            : static_cast<juce::int64>(SampleStreamingManager::getPreloadSamples(targetRate));
+        const int preloadFrames = static_cast<int>(juce::jmin(preloadLimit, hostLength));
 
-        auto preloadBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, actualPreloadSize);
-        if (!reader->read(preloadBuffer.get(), 0, actualPreloadSize, 0, true, true))
+        auto preloadBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, preloadFrames);
+        bool ok = false;
+        if (ratio.isUnity())
+        {
+            ok = reader->read(preloadBuffer.get(), 0, preloadFrames, 0, true, true);
+        }
+        else if (const auto* pair = converters->add(srcSampleRate))
+        {
+            // Best tier: it is also what a non-realtime tail and the converted cache use,
+            // so those continue the preload exactly.
+            ok = readConverted(*reader, pair->best, *preloadBuffer, scratch);
+        }
+
+        if (!ok)
+        {
+            drop();
             continue;
+        }
 
-        if (totalLength > actualPreloadSize)
+        if (hostLength > preloadFrames)
             ringChannels = juce::jmax(ringChannels, numChannels);
 
         staged.push_back({ layer, std::move(preloadBuffer), srcSampleRate, totalLength });
     }
 
-    // Size the stream pool before any layer of this kit can play.
-    configureStreamPool(ringChannels);
+    if (abortLoad.load())
+    {
+        isKitLoading.store(false);
+        return;
+    }
 
+    // Size the stream pool and install the converters before any layer of this kit can
+    // play. A first load is playable layer by layer as it publishes; a rebuild only once
+    // every layer is at the new rate.
+    installStreaming(ringChannels, std::move(converters), rebuild ? 0.0 : targetRate);
+
+    bool aborted = false;
     for (auto& s : staged)
     {
         if (abortLoad.load())
+        {
+            aborted = true;
             break;
+        }
 
         // Publish under voiceLock: every reader of these fields (triggerNote, the voices,
         // getRequiredChannelCount) holds it. Pointer moves only — anything replaced is
@@ -355,33 +475,47 @@ void VoiceManager::loadSamples(bool offline)
         }
     }
 
+    if (rebuild && !aborted)
+    {
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        preloadRate = targetRate;
+    }
+
     isKitLoading.store(false);
 }
 
-void VoiceManager::configureStreamPool(int numChannels)
+void VoiceManager::installStreaming(int numChannels, std::unique_ptr<const ConverterBank> converters,
+                                    double playableRate)
 {
     const int wanted = juce::jlimit(0, SampleStreamingManager::MAX_CHANNELS, numChannels);
-    if (wanted == streamingManager->getPoolChannels())
-        return;
 
-    auto pool = streamingManager->allocatePool(wanted);   // allocation, no locks held
+    std::unique_ptr<SampleStreamingManager::Pool> pool;
+    if (wanted != streamingManager->getPoolChannels())
+        pool = streamingManager->allocatePool(wanted);    // allocation, no locks held
+
     {
-        auto service = streamingManager->lockService();   // disk thread idle
+        auto service = streamingManager->lockService();   // disk workers idle
         const juce::SpinLock::ScopedLockType lock(voiceLock);
-        silenceAllVoices(/*onlyStreaming*/ true);         // nothing may read the old rings
-        streamingManager->swapPool(pool);
+        silenceAllVoices(/*onlyStreaming*/ true);         // nothing may read the old rings or converters
+        if (pool)
+            streamingManager->swapPool(pool);
+        streamingManager->swapConverters(converters);
+        preloadRate = playableRate;
     }
-    pool.reset();   // the old pool, freed outside the locks
-    streamingManager->startDiskThread();
+    pool.reset();         // the old pool and converters, freed outside the locks
+    converters.reset();
+    streamingManager->startDiskWorkers();
 }
 
 void VoiceManager::retireKit(std::unique_ptr<DrumKit> kit)
 {
-    // Every stream was closed under voiceLock. Taking the service lock waits out a disk
-    // read that started before that, so nothing references the kit's layers afterwards.
+    // Every stream was closed and the cache unpublished under voiceLock. Taking the service
+    // lock waits out a disk read or cache fill that started before that, so nothing
+    // references the kit's layers afterwards.
     {
         auto service = streamingManager->lockService();
         streamingManager->clearReaderCache();   // files may have changed on disk
+        streamingManager->getCache().reset();
     }
     kit.reset();
 }
@@ -409,16 +543,36 @@ void VoiceManager::clearKit()
         const juce::SpinLock::ScopedLockType lock(voiceLock);
         silenceAllVoices();
         oldKit = std::move(currentKit);
+        preloadRate = 0.0;
+        streamingManager->getCache().unpublishAll();
         for (auto& history : recentSamples)
             history.clear();
     }
     retireKit(std::move(oldKit));
-    configureStreamPool(0);
+    installStreaming(0, nullptr, 0.0);
 }
 
 void VoiceManager::setPolyphony(int maxVoices)
 {
     maxActiveVoices.store(juce::jlimit(1, MAX_VOICES, maxVoices));
+}
+
+void VoiceManager::setOfflineMode(bool offline)
+{
+    offlineMode.store(offline);
+    streamingManager->setNonRealtime(isNonRealtime());
+}
+
+void VoiceManager::setNonRealtime(bool shouldBeNonRealtime) noexcept
+{
+    nonRealtime.store(shouldBeNonRealtime);
+    streamingManager->setNonRealtime(isNonRealtime());
+}
+
+double VoiceManager::getPreloadRate() const
+{
+    const juce::SpinLock::ScopedLockType lock(voiceLock);
+    return preloadRate;
 }
 
 uint64_t VoiceManager::getStreamUnderrunCount() const noexcept

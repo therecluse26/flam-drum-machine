@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ConvertedSampleCache.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
 #include <atomic>
@@ -21,9 +22,10 @@ class SampleStreamingManager;
  * life to one stream slot of the SampleStreamingManager, so its ring travels with it when
  * VoiceManager moves it to a fade slot.
  *
- * Positions are host-rate frames (hostPos counts frames played since the hit sounded).
- * Source frames are derived from them in one place, so a kit resampled to the host rate
- * reduces every path to a straight copy-with-gain.
+ * Everything the voice reads is already at the host rate: the preload is converted at
+ * kit load, the ring by the disk workers, and a converted-cache entry by worker 0. So
+ * rendering is a straight copy-with-gain, and every position (hostPos, the stream's frames,
+ * the ends) counts host-rate frames.
  */
 class SampleVoice
 {
@@ -46,8 +48,10 @@ public:
     void reset();
 
     /**
-     * Starts `layer` (its preloadBuffer must be published) after `startDelay` frames of
-     * the next render. Opens the voice's stream when the sample outlasts its preload.
+     * Starts `layer` (its preloadBuffer must be published at this voice's rate) after
+     * `startDelay` frames of the next render. When the sample outlasts its preload it plays
+     * from the converted cache if the layer is cached there, else it opens the voice's
+     * stream.
      */
     void startNote(const SampleLayer& layer, float velocity, int startDelay);
 
@@ -83,26 +87,21 @@ private:
      *  `finished` when the voice ends inside them. */
     int computeGains(float* gains, int n, bool& finished);
 
-    /** Matched rates: contiguous spans of preload and ring, mixed with the gains. */
-    void mixDirect(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
-                   const RenderContext& context);
+    /** Contiguous spans of preload and ring, mixed with the gains. */
+    void mix(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
+             const RenderContext& context);
 
-    /** Mismatched rates: the only rate conversion (linear interpolation). */
-    void mixInterpolated(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
-                         const RenderContext& context);
-
-    /** Source frames below the return value are readable; waits for frameEnd when
-     *  rendering non-realtime. Counts an underrun when frameEnd isn't reached. */
-    juce::int64 availableSourceEnd(juce::int64 frameEnd, const RenderContext& context);
+    /** Frames below the return value are readable; waits for frameEnd when rendering
+     *  non-realtime. Counts an underrun when frameEnd isn't reached. */
+    juce::int64 availableEnd(juce::int64 frameEnd, const RenderContext& context);
 
     /** endHostFrame = the earliest of sample end, release end and fade end; the stream
      *  fetches nothing past it. */
     void updatePlaybackEnd();
     juce::int64 releaseFrames(float seconds) const noexcept;
 
-    juce::int64 sourceFrameFloor(juce::int64 hostFrame) const noexcept;
-    juce::int64 sourceFramesNeededBefore(juce::int64 hostFrame) const noexcept;
     void finish();
+    void releaseCacheEntry() noexcept;
 
     SampleStreamingManager* const streamer;
     const int streamSlot;
@@ -112,13 +111,14 @@ private:
     std::atomic<bool> active{false};
 
     const SampleLayer* currentLayer{nullptr};
-    const juce::AudioBuffer<float>* preload{nullptr};   // owned by the kit, outlives the voice's use
+    // The kit's preload, or a cache entry's whole sample; either outlives the voice's use
+    // (the kit is retired only with every voice silenced, the entry is held until finish).
+    const juce::AudioBuffer<float>* preload{nullptr};
+    const ConvertedSampleCache::Entry* cacheEntry{nullptr};   // held while it plays
     int numChannels{0};
     juce::int64 preloadFrames{0};
-    juce::int64 totalFrames{0};
+    juce::int64 totalFrames{0};        // the whole sample, host frames
 
-    double rate{1.0};             // source frames per host frame
-    bool unityRate{true};
     double targetSampleRate{44100.0};
 
     juce::int64 hostPos{0};             // host frames played
