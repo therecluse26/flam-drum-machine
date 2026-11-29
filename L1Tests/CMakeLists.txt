@@ -11,6 +11,7 @@ set(FLAM_L1_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleVoice.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleStreamingManager.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleRateConverter.cpp
+    ${CMAKE_SOURCE_DIR}/Source/Core/ConvertedSampleCache.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/Mixer.cpp
     ${CMAKE_SOURCE_DIR}/Source/Formats/FlamKitLoader.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/TenBandGraphicEQ.cpp

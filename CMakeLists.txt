@@ -83,6 +83,7 @@ target_sources(FLAM
         Source/Core/SampleVoice.cpp
         Source/Core/SampleStreamingManager.cpp
         Source/Core/SampleRateConverter.cpp
+        Source/Core/ConvertedSampleCache.cpp
         Source/Core/Mixer.cpp
         Source/Formats/FlamKitLoader.cpp
         Source/Repository/RepositoryManager.cpp
@@ -191,6 +192,7 @@ set(FLAM_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleVoice.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleStreamingManager.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleRateConverter.cpp
+    ${CMAKE_SOURCE_DIR}/Source/Core/ConvertedSampleCache.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/Mixer.cpp
     ${CMAKE_SOURCE_DIR}/Source/Formats/FlamKitLoader.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/IRConvolver.cpp
