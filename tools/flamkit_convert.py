@@ -53,6 +53,23 @@ except ImportError:
     _AUDIO_OK = False
 
 
+# The flamkit.yaml schema version this script writes and reads. Keep it equal to
+# FLAMKIT_FORMAT_VERSION in Source/Formats/FlamKitLoader.h (see FeatureSpecs/FlamKitFormat.md).
+FLAMKIT_FORMAT_VERSION = 1
+
+
+def _kit_format_version(kit: dict, kit_yaml_path) -> int:
+    """The kit's declared formatVersion (1 when absent); exits if this script can't read it."""
+    version = kit.get("formatVersion", 1)
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        sys.exit(f"Error: {kit_yaml_path} has an invalid formatVersion {version!r}: "
+                 f"it must be a whole number, 1 or higher")
+    if version > FLAMKIT_FORMAT_VERSION:
+        sys.exit(f"Error: {kit_yaml_path} uses kit format version {version}, but this script "
+                 f"reads kit format version {FLAMKIT_FORMAT_VERSION} and older")
+    return version
+
+
 # ---------------------------------------------------------------------------
 # Human-readable channel name mapping for DrumGizmo channel names
 # ---------------------------------------------------------------------------
@@ -483,7 +500,7 @@ def parse_sfz(
 
         # Optional: rewrite file extension (e.g. .flac → .wav)
         if replace_ext:
-            sample = str(Path(sample).with_suffix(replace_ext))
+            sample = Path(sample).with_suffix(replace_ext).as_posix()
 
         # SFZ ranges are inclusive MIDI integers; FlamKit ranges are 0-1 floats. Put each
         # boundary half a velocity step outside the range, so that adjacent SFZ ranges
@@ -591,6 +608,7 @@ def emit_flamkit_yaml(
     out.mkdir(parents=True, exist_ok=True)
 
     doc = {
+        "formatVersion": FLAMKIT_FORMAT_VERSION,
         "name":        kit_name or kit_data["kit_name"],
         "author":      author,
         "description": kit_data.get("kit_desc", ""),
@@ -631,13 +649,15 @@ def normalize_kit(
 
     with open(kit_yaml_path) as f:
         kit = yaml.safe_load(f)
+    _kit_format_version(kit, kit_yaml_path)
 
     kit_dir = Path(kit_yaml_path).parent
     seen: set = set()
     for piece in kit.get("pieces", []):
         for art in piece.get("articulations", []):
             for layer in art.get("layers", []):
-                p = (kit_dir / layer["sampleFile"]).resolve()
+                # Like FlamKitLoader: '\' separates path components on every OS.
+                p = (kit_dir / layer["sampleFile"].replace("\\", "/")).resolve()
                 if p.exists():
                     seen.add(p)
 
@@ -701,8 +721,11 @@ def generate_lite(
     """
     with open(kit_yaml_path) as f:
         kit = yaml.safe_load(f)
+    version = _kit_format_version(kit, kit_yaml_path)
 
-    kit_lite = copy.deepcopy(kit)
+    # The lite kit keeps the source's schema version, written first like every FlamKit writer does.
+    kit_lite = {"formatVersion": version}
+    kit_lite.update((k, v) for k, v in copy.deepcopy(kit).items() if k != "formatVersion")
     kit_lite["name"] = kit_lite.get("name", "Kit") + " Lite"
 
     removed_total = 0
