@@ -21,10 +21,12 @@ namespace flamforge
 //   Message thread  — setReader(), playRegion(), stop()
 //   Audio thread    — getNextAudioBlock()
 //
-// Reader swap safety: reader_ is std::atomic<shared_ptr<>> so the audio
-// thread takes a local copy at the top of each block; the shared_ptr keeps
-// the reader alive for that block even if the message thread replaces it
-// concurrently. No heap allocation occurs in the audio path.
+// Reader swap safety: reader_ is guarded by a spin lock held only for a
+// pointer copy, so the audio thread takes a local copy at the top of each
+// block; the shared_ptr keeps the reader alive for that block even if the
+// message thread replaces it concurrently. No heap allocation occurs in the
+// audio path. (std::atomic<std::shared_ptr> is not used: GCC 11 and Apple's
+// libc++ do not provide it.)
 // ---------------------------------------------------------------------------
 class SegmentPlayer : public juce::AudioSource
 {
@@ -36,7 +38,11 @@ public:
     void setReader (std::shared_ptr<juce::AudioFormatReader> r)
     {
         stop();
-        reader_.store (std::move (r));
+        {
+            const juce::SpinLock::ScopedLockType lock (readerLock_);
+            reader_.swap (r);
+        }
+        // The previous reader, if this was its last owner, is destroyed here, outside the lock.
     }
 
     // Begin playing [startSample, endSample) immediately.
@@ -44,7 +50,7 @@ public:
     // Noop if no reader has been set.
     void playRegion (int64_t startSample, int64_t endSample)
     {
-        if (reader_.load() == nullptr) return;
+        if (currentReader() == nullptr) return;
         regionEnd_.store (endSample,   std::memory_order_release);
         playhead_.store  (startSample, std::memory_order_release);
         playing_.store   (true,        std::memory_order_release);
@@ -66,7 +72,7 @@ public:
 
         // Local copy: keeps the reader alive for this entire block even if the
         // message thread calls setReader() during the callback.
-        const auto r = reader_.load();
+        const auto r = currentReader();
         if (r == nullptr)
         {
             playing_.store (false, std::memory_order_release);
@@ -101,7 +107,14 @@ public:
     }
 
 private:
-    std::atomic<std::shared_ptr<juce::AudioFormatReader>> reader_;
+    std::shared_ptr<juce::AudioFormatReader> currentReader() const
+    {
+        const juce::SpinLock::ScopedLockType lock (readerLock_);
+        return reader_;
+    }
+
+    juce::SpinLock readerLock_;
+    std::shared_ptr<juce::AudioFormatReader> reader_;
     std::atomic<int64_t> playhead_  { 0 };
     std::atomic<int64_t> regionEnd_ { 0 };
     std::atomic<bool>    playing_   { false };
