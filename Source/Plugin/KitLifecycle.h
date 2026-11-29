@@ -6,6 +6,7 @@
 
 #include "PluginProcessor.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -87,18 +88,20 @@ public:
         early save never loses it. */
     void writeState(juce::ValueTree& sessionTree) const;
 
-    /** prepareToPlay's share of the mixer, serialised against kit reconfiguration. */
+    /** prepareToPlay's share of the mixer, serialised against kit reconfiguration. Also marks a
+        new engine preparation, whose preload rebuild (at a new rate) an offline block waits for. */
     void prepareMixer(double sampleRate, int blockSize);
 
     /** Lock-free check for processBlock. */
     bool isLoadInFlight() const noexcept { return loadInFlight.load(std::memory_order_acquire); }
 
     /**
-     * processBlock, every block (audio thread; lock-free, no allocation): does this block render
-     * offline, so that it may wait for a kit request in flight (finishLoadForOfflineRender())?
-     * That is the host's non-realtime flag, unless the blocks have been arriving at real-time
-     * pace since the host last set it. AU hosts set the flag through a property that can stay
-     * set after a bounce, and a real-time callback must not sit in a long wait.
+     * processBlock, once per host block (audio thread; lock-free, no allocation): does this block
+     * render offline? Only then may it wait for the kit (waitForOfflineRender()), and only then
+     * does the engine wait for disk data. That is the host's non-realtime flag, unless the blocks
+     * have been arriving at real-time pace since the host last set it. AU hosts set the flag
+     * through a property that can stay set after a bounce, and a real-time callback must not sit
+     * in a long wait. Call it exactly once per block: it measures the host's cadence.
      */
     bool blockRendersOffline(int numSamples) noexcept;
 
@@ -107,12 +110,20 @@ public:
         thread. */
     void forgetRenderCadence() noexcept;
 
-    /** Non-realtime processBlock only (caller holds the callback lock): wait for the in-flight
-        request's outcome and apply it inline, so the block renders with the restored kit and
-        mixer instead of silence. */
-    void finishLoadForOfflineRender();
+    /**
+     * Offline processBlock only (caller holds the callback lock), before it renders: wait for
+     * what the block needs to play the session's kit, all under one deadline:
+     *   - a kit request in flight: its outcome is applied inline, so the block renders with the
+     *     restored kit and mixer instead of silence;
+     *   - the engine's preloads: after prepareToPlay() at a new rate the engine rebuilds them in
+     *     the background and starts no note until they are all published (FlamEngine::
+     *     isKitLoaded() is false for exactly that time).
+     * Past the deadline the block renders as-is and the snapshot carries a warning; later blocks
+     * do not wait again for the same request, or for the rebuild of the same prepareToPlay().
+     */
+    void waitForOfflineRender();
 
-    /** Default bound for finishLoadForOfflineRender(); after it the block renders as-is and the
+    /** Default bound for waitForOfflineRender(); after it the block renders as-is and the
         snapshot carries a warning. Generous on purpose: an offline bounce has no deadline, a
         bounce without its kit is useless, and kits normally load in well under a few seconds,
         so this only ends a load that is stuck (a hung network drive, say). */
@@ -182,7 +193,10 @@ private:
         bool publishedApplied = false;
         Outcome published;
 
-        juce::uint32 offlineGaveUpGeneration = 0;  // don't re-wait every block after a timeout
+        // Don't re-wait every block after a timeout: the request, and the prepareEpoch whose
+        // engine rebuild, an offline block gave up on (0 = none).
+        juce::uint32 offlineGaveUpGeneration = 0;
+        juce::uint32 offlineGaveUpPrepare = 0;
     };
 
     void startRequestLocked(Request request);  // sessionMutex held
@@ -208,6 +222,11 @@ private:
     bool reconfigure(juce::uint32 generation);              // true if this call applied it
     void commit(juce::uint32 generation);
 
+    // waitForOfflineRender()'s two waits. Each returns false when the block should stop waiting
+    // and render as-is (gave up now or earlier, or the processor is closing).
+    bool finishRequestsForOfflineRender(std::chrono::steady_clock::time_point deadline, int timeoutMs);
+    bool waitForEngineForOfflineRender(std::chrono::steady_clock::time_point deadline, int timeoutMs);
+
     FlamAudioProcessor& processor;
 
     mutable std::mutex sessionMutex;
@@ -227,6 +246,7 @@ private:
     std::atomic<bool> loadInFlight{false};
     std::atomic<bool> exitRequested{false};
     std::atomic<int> offlineWaitMs{offlineWaitTimeoutMs};
+    std::atomic<juce::uint32> prepareEpoch{0};  // prepareMixer() calls so far
 
     // Render cadence (blockRendersOffline()). A window of cadenceWindowMs of audio is compared
     // with the wall time its blocks took; real time takes as long as the audio lasts (bursts

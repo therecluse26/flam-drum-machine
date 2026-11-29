@@ -173,19 +173,29 @@ void FlamAudioProcessor::changeProgramName(int index, const juce::String& newNam
 
 void FlamAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    engine.prepareToPlay(sampleRate, samplesPerBlock);
+    // processBlock() splits host blocks into sub-blocks of this size, so a host that reports
+    // no usable size still gets a working one.
+    const int blockSize = juce::jmax(1, samplesPerBlock);
+
+    // At a new rate the engine starts rebuilding its preloads in the background here; an
+    // offline block waits for that (KitLifecycle::waitForOfflineRender()).
+    engine.prepareToPlay(sampleRate, blockSize);
 
     // Re-prepare the mixer's DSP only. Its channel layout belongs to the kit and is set by the
     // kit lifecycle; rebuilding it here would wipe the restored mixer settings.
-    kitLifecycle->prepareMixer(sampleRate, samplesPerBlock);
+    kitLifecycle->prepareMixer(sampleRate, blockSize);
 
     // An installed kit variant follows the session rate: a new rate with a matching sibling
     // installed switches to it in the background (same kit and depth, mixer untouched).
     kitLifecycle->setHostSampleRate(sampleRate);
 
-    // Main Mix (stereo) + one mono bus per possible mixer channel, so a kit change never
-    // needs a reallocation on the audio thread.
-    mixerOutputBuffer.setSize(2 + Mixer::maxChannels, samplesPerBlock, false, false, true);
+    // Everything a sub-block renders into, for the full bus layout: Main Mix (stereo) plus one
+    // mono bus per possible mixer channel. Neither a kit change nor a host block of any size
+    // then needs an allocation on the audio thread.
+    mixerOutputBuffer.setSize(2 + Mixer::maxChannels, blockSize, false, false, true);
+    engineScratch.setSize(2, blockSize, false, false, true);
+    subBlockMidi.ensureSize(static_cast<size_t>(subBlockMidiBytes));
+    preparedBlockSize.store(blockSize, std::memory_order_release);
 
     updateEngineParameters();
 
@@ -230,76 +240,142 @@ bool FlamAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) cons
 void FlamAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
-    engine.setNonRealtime(isNonRealtime());
     const int numSamples = buffer.getNumSamples();
+
+    // One verdict per host block (it also measures the host's block cadence): does this block
+    // render offline? Only then does the engine wait for streamed data, and only then may the
+    // block wait for the kit. A non-realtime flag whose blocks arrive at real-time pace counts
+    // as real time (see blockRendersOffline()), so a stale flag never stalls the audio thread.
+    const bool offline = kitLifecycle->blockRendersOffline(numSamples);
+    engine.setNonRealtime(offline);
+
+    // Every channel starts silent: channels no bus owns, and buses without a mixer channel,
+    // stay that way.
+    buffer.clear();
+
+    // Before prepareToPlay() nothing is sized for rendering: the block stays silent and its
+    // notes are dropped. Each size is checked, so no sub-block can outgrow a buffer.
+    const int subBlockSize = juce::jmin(preparedBlockSize.load(std::memory_order_acquire),
+                                        engine.getMultiChannelBuffer().getNumSamples(),
+                                        mixerOutputBuffer.getNumSamples(),
+                                        engineScratch.getNumSamples());
+    if (subBlockSize <= 0 || perChannelMixer == nullptr)
+    {
+        midiMessages.clear();
+        return;
+    }
 
     updateEngineParameters();
 
-    // Offline render straight after a restore: wait for the kit instead of rendering silence.
-    // Real-time processing never waits; it plays whatever is loaded. A non-realtime flag whose
-    // blocks arrive at real-time pace is treated as real time (see blockRendersOffline()).
-    if (kitLifecycle->blockRendersOffline(numSamples) && kitLifecycle->isLoadInFlight())
-        kitLifecycle->finishLoadForOfflineRender();
+    // Offline render straight after a restore, or straight after prepareToPlay() at a new rate:
+    // wait for the kit and the engine's preloads instead of rendering without them. Real-time
+    // processing never waits; it plays whatever is ready.
+    if (offline)
+        kitLifecycle->waitForOfflineRender();
 
-    // Process audio through the engine (renders voices to multi-channel internal buffer)
-    engine.processBlock(buffer, midiMessages);
+    const auto outputs = findOutputChannels(buffer);
 
-    // Process multi-channel audio through mixer
-    if (perChannelMixer)
+    // The usual case: the block fits, and takes the host's MIDI as it is.
+    if (numSamples <= subBlockSize)
     {
-        const int numMixerChannels = perChannelMixer->getNumChannels();
-
-        // Allocate unified output buffer:
-        // - Channels 0-1: Main Mix (stereo)
-        // - Channels 2+: Individual buses (mono, one per mixer channel)
-        const int totalOutputChannels = 2 + numMixerChannels;
-
-        if (mixerOutputBuffer.getNumChannels() < totalOutputChannels ||
-            mixerOutputBuffer.getNumSamples() < numSamples)
-        {
-            mixerOutputBuffer.setSize(totalOutputChannels, numSamples, false, false, true);
-        }
-
-        // Get multi-channel buffer from engine and process through mixer
-        const auto& multiChannelBuffer = engine.getMultiChannelBuffer();
-
-        // Process through mixer (routing, FX, solo/mute, metering)
-        // Mixer will write to all output channels based on routing settings
-        perChannelMixer->process(multiChannelBuffer, mixerOutputBuffer, numSamples);
-
-        // Split mixer output buffer into JUCE's separate output buses
-
-        // Bus 0: Main Mix (stereo) - copy from mixerOutputBuffer channels 0-1
-        if (getBusCount(false) > 0)
-        {
-            auto mainBus = getBusBuffer(buffer, false, 0);
-            mainBus.clear();
-            if (mainBus.getNumChannels() >= 1)
-                mainBus.copyFrom(0, 0, mixerOutputBuffer, 0, 0, numSamples);
-            if (mainBus.getNumChannels() >= 2)
-                mainBus.copyFrom(1, 0, mixerOutputBuffer, 1, 0, numSamples);
-        }
-
-        // Buses 1-N: Individual channels (mono) - copy from mixerOutputBuffer channels 2+
-        const int totalBuses = getBusCount(false);
-        for (int busIdx = 1; busIdx <= numMixerChannels && busIdx < totalBuses; ++busIdx)
-        {
-            // Only process enabled buses
-            if (auto* bus = getBus(false, busIdx))
-            {
-                if (bus->isEnabled())
-                {
-                    auto individualBus = getBusBuffer(buffer, false, busIdx);
-                    if (individualBus.getNumChannels() >= 1)
-                    {
-                        const int srcChannel = 2 + (busIdx - 1);  // Channel 2 is bus 1, etc.
-                        individualBus.clear();
-                        individualBus.copyFrom(0, 0, mixerOutputBuffer, srcChannel, 0, numSamples);
-                    }
-                }
-            }
-        }
+        renderSubBlock(buffer, outputs, 0, numSamples, midiMessages);
+        midiMessages.clear();
+        return;
     }
+
+    // A block larger than the prepared size: sub-blocks of at most subBlockSize frames, each
+    // with its own events, offsets relative to the sub-block. Events before the block go to the
+    // first sub-block, events past its end to the last (the engine plays them on its first or
+    // last frame, as it would in one block).
+    auto event = midiMessages.cbegin();
+    const auto noMoreEvents = midiMessages.cend();
+    constexpr int eventHeaderBytes = static_cast<int>(sizeof(juce::int32) + sizeof(juce::uint16));
+
+    for (int start = 0; start < numSamples || event != noMoreEvents;)
+    {
+        int end = juce::jmin(start + subBlockSize, numSamples);
+        const bool lastSubBlock = end == numSamples;
+
+        subBlockMidi.clear();
+        for (; event != noMoreEvents; ++event)
+        {
+            const auto meta = *event;
+            if (!lastSubBlock && meta.samplePosition >= end)
+                break;
+
+            if (subBlockMidi.data.size() + eventHeaderBytes + meta.numBytes > subBlockMidiBytes)
+            {
+                if (subBlockMidi.isEmpty())
+                    continue;  // larger than the whole reserve (a huge SysEx): the engine ignores it anyway
+
+                // Full: end this sub-block at the event; the next one starts with it. A
+                // zero-length sub-block (the event is on `start`) just plays its events.
+                end = juce::jlimit(start, juce::jmax(start, numSamples - 1), meta.samplePosition);
+                break;
+            }
+
+            subBlockMidi.addEvent(meta.data, meta.numBytes, juce::jmax(0, meta.samplePosition - start));
+        }
+
+        renderSubBlock(buffer, outputs, start, end - start, subBlockMidi);
+        start = end;
+    }
+
+    midiMessages.clear();
+}
+
+FlamAudioProcessor::OutputChannels FlamAudioProcessor::findOutputChannels(
+    const juce::AudioBuffer<float>& buffer) const
+{
+    // The layout says where each bus is; the buffer may still have fewer channels than that.
+    const int available = buffer.getNumChannels();
+    auto channelOf = [this, available](int busIndex, int channel) {
+        const auto* bus = getBus(false, busIndex);
+        if (bus == nullptr || !bus->isEnabled() || channel >= bus->getNumberOfChannels())
+            return -1;
+        const int index = getChannelIndexInProcessBlockBuffer(false, busIndex, channel);
+        return index < available ? index : -1;
+    };
+
+    OutputChannels outputs;
+    const int numBuses = getBusCount(false);
+    if (numBuses > 0)
+    {
+        outputs.mainLeft = channelOf(0, 0);
+        outputs.mainRight = channelOf(0, 1);
+    }
+
+    outputs.numBuses = juce::jlimit(0, juce::jmax(0, juce::jmin(Mixer::maxChannels, numBuses - 1)),
+                                    perChannelMixer->getNumChannels());
+    for (int i = 0; i < outputs.numBuses; ++i)
+        outputs.bus[static_cast<size_t>(i)] = channelOf(1 + i, 0);
+    return outputs;
+}
+
+void FlamAudioProcessor::renderSubBlock(juce::AudioBuffer<float>& buffer, const OutputChannels& outputs,
+                                        int startSample, int numSamples, juce::MidiBuffer& midi)
+{
+    // The engine renders into its own multi-channel buffer and clears the stereo buffer it is
+    // given (and the MIDI); a view of the scratch buffer gives it this sub-block's length. The
+    // view refers to existing channels, so it allocates nothing.
+    juce::AudioBuffer<float> engineOut(engineScratch.getArrayOfWritePointers(),
+                                       engineScratch.getNumChannels(), numSamples);
+    engine.processBlock(engineOut, midi);
+
+    if (numSamples == 0)
+        return;  // a zero-length block only plays its notes
+
+    // Routing, FX, solo/mute, metering. Channels 0-1: Main Mix; channel 2 + i: Bus i + 1.
+    perChannelMixer->process(engine.getMultiChannelBuffer(), mixerOutputBuffer, numSamples);
+
+    if (outputs.mainLeft >= 0)
+        buffer.copyFrom(outputs.mainLeft, startSample, mixerOutputBuffer, 0, 0, numSamples);
+    if (outputs.mainRight >= 0)
+        buffer.copyFrom(outputs.mainRight, startSample, mixerOutputBuffer, 1, 0, numSamples);
+
+    for (int i = 0; i < outputs.numBuses; ++i)
+        if (const int channel = outputs.bus[static_cast<size_t>(i)]; channel >= 0)
+            buffer.copyFrom(channel, startSample, mixerOutputBuffer, 2 + i, 0, numSamples);
 }
 
 bool FlamAudioProcessor::hasEditor() const
@@ -563,16 +639,17 @@ void FlamAudioProcessor::updateEngineParameters()
 
         if (eqBypassParam)
             perChannelMixer->setMasterEQEnabled(eqBypassParam->get());
-        if (eq31HzParam)   perChannelMixer->setMasterEQBandGain(0, eq31HzParam->get());
-        if (eq62HzParam)   perChannelMixer->setMasterEQBandGain(1, eq62HzParam->get());
-        if (eq125HzParam)  perChannelMixer->setMasterEQBandGain(2, eq125HzParam->get());
-        if (eq250HzParam)  perChannelMixer->setMasterEQBandGain(3, eq250HzParam->get());
-        if (eq500HzParam)  perChannelMixer->setMasterEQBandGain(4, eq500HzParam->get());
-        if (eq1kHzParam)   perChannelMixer->setMasterEQBandGain(5, eq1kHzParam->get());
-        if (eq2kHzParam)   perChannelMixer->setMasterEQBandGain(6, eq2kHzParam->get());
-        if (eq4kHzParam)   perChannelMixer->setMasterEQBandGain(7, eq4kHzParam->get());
-        if (eq8kHzParam)   perChannelMixer->setMasterEQBandGain(8, eq8kHzParam->get());
-        if (eq16kHzParam)  perChannelMixer->setMasterEQBandGain(9, eq16kHzParam->get());
+
+        // Only a gain that changed: setting a band (even to its current gain) makes the EQ
+        // recompute its filter coefficients on the next block, which allocates (in the DSP).
+        const std::array<juce::AudioParameterFloat*, 10> eqBands {
+            eq31HzParam, eq62HzParam, eq125HzParam, eq250HzParam, eq500HzParam,
+            eq1kHzParam, eq2kHzParam, eq4kHzParam, eq8kHzParam, eq16kHzParam
+        };
+        for (int band = 0; band < static_cast<int>(eqBands.size()); ++band)
+            if (auto* param = eqBands[static_cast<size_t>(band)])
+                if (const float gain = param->get(); !juce::exactlyEqual(gain, perChannelMixer->getMasterEQBandGain(band)))
+                    perChannelMixer->setMasterEQBandGain(band, gain);
 
         if (compBypassParam)     perChannelMixer->setMasterCompressorEnabled(compBypassParam->get());
         if (compAttackParam)     perChannelMixer->setMasterCompressorAttack(compAttackParam->get());
