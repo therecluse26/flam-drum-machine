@@ -118,6 +118,12 @@ mid-transient with no pre-roll, so that pre-ringing (≤ −58 dBFS peak,
 −105 dBFS rms below 16 kHz) is cut off at t = 0. This is inherent to any
 linear-phase resampler on hard-trimmed samples and is inaudible in practice.
 
+Engine check: `flam-demo --check` passes on both 48k variants. Per-piece
+Main Mix peaks match the native kits on average (−0.05 dB Muldjord, −0.02 dB
+DRS). Single cymbal rows differ by up to ±1.4 dB, because a sample peak
+depends on where the sampling grid falls. True peaks agree: 1-RideR measures
+−15.6 dBTP native and −15.7 dBTP at 48k.
+
 ## 3. Package
 
 `scripts/package_kit.py` reproduces the old release flow locally. It stages
@@ -162,6 +168,19 @@ split, while the 44.1k one does not. `--float-grid-bits 24` at convert time
 brings the lite archive from 1.07 GB down to 690 MB (≈ 1.75 GB full, no split)
 at a −150 dBFS rms cost. It is not the default, because it re-quantizes a
 float master. It is a maintainer's call.
+
+**Pre-upload check.** Install each archive through the plugin's own client
+code: the same join, SHA-256, entry-safety and extraction code
+`RepositoryManager` runs. The check uses the files beside the snippet,
+extracts them into `<dist>/install-check/`, and deletes the result afterwards:
+
+```sh
+FLAM_VARIANT_SNIPPET=~/flam-variants/dist/drskit/DRSKit-2.1-48k-full.index-variant.json \
+  build/tests/flam-tests_artefacts/Debug/flam-tests "[release-archive]"
+```
+
+For a load test through the engine, use
+`build/flam-demo_artefacts/Debug/flam-demo --kit <variant> --check --sr 48000`.
 
 The old `~/.cache/flam-FLA99/build_release.sh` is not on disk any more;
 `package_kit.py` replaces it. One deliberate difference: the published

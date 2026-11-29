@@ -467,3 +467,83 @@ TEST_CASE ("a pre-variant install still counts as installed", "[repository][inst
     CHECK (kit.isInstalled);
     CHECK_FALSE (kit.variants[0].isInstalled);
 }
+
+// =============================================================================
+// Pre-upload check of a real release archive (opt-in, hidden from the default run)
+// =============================================================================
+
+// FLAM_VARIANT_SNIPPET=<dist>/<name>.index-variant.json flam-tests "[release-archive]"
+// Installs the archive (or its parts) that scripts/package_kit.py wrote next to
+// the snippet through RepositoryManager::installVariant — the same fetch, join,
+// SHA-256, entry-safety and extraction code the plugin runs — into
+// <dist>/install-check/, then checks that every sample in the packaged variant
+// manifest landed on disk. Deletes the install afterwards.
+TEST_CASE ("packaged release archive installs through the client code", "[.][release-archive]")
+{
+    const auto snippetPath = juce::SystemStats::getEnvironmentVariable ("FLAM_VARIANT_SNIPPET", {});
+    if (snippetPath.isEmpty())
+        SKIP ("set FLAM_VARIANT_SNIPPET to a <name>.index-variant.json written by scripts/package_kit.py");
+
+    ScopedMessageManager mm;
+    const juce::File snippet (snippetPath);
+    REQUIRE (snippet.existsAsFile());
+    const auto dist = snippet.getParentDirectory();
+
+    auto v = juce::JSON::parse (snippet);
+    REQUIRE (v.getDynamicObject() != nullptr);
+    // Point each URL at the file of the same name beside the snippet.
+    auto localUrl = [&dist] (const juce::var& url)
+    {
+        return fileUrl (dist.getChildFile (url.toString().fromLastOccurrenceOf ("/", false, false)));
+    };
+    if (v.hasProperty ("downloadUrl"))
+        v.getDynamicObject()->setProperty ("downloadUrl", localUrl (v["downloadUrl"]));
+    if (auto* parts = v["parts"].getArray())
+        for (auto& p : *parts)
+            p.getDynamicObject()->setProperty ("url", localUrl (p["url"]));
+
+    juce::DynamicObject::Ptr kitObj = new juce::DynamicObject();
+    kitObj->setProperty ("id", "release-check");
+    kitObj->setProperty ("name", snippet.getFileNameWithoutExtension());
+    kitObj->setProperty ("variants", juce::Array<juce::var> { v });
+    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+    root->setProperty ("formatVersion", 2);
+    root->setProperty ("kits", juce::Array<juce::var> { juce::var (kitObj.get()) });
+
+    const auto installRoot = dist.getChildFile ("install-check");
+    installRoot.deleteRecursively();
+    RepositoryManager mgr (installRoot);
+    auto warnings = mgr.setIndexFromJson (juce::JSON::toString (juce::var (root.get())), "local");
+    INFO (warnings.joinIntoString ("; "));
+    REQUIRE (warnings.isEmpty());
+    const auto kit = mgr.getKits().at (0);
+    REQUIRE (kit.variants.size() == 1);
+
+    juce::File yaml;
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    const auto result = install (mgr, kit, kit.variants[0], yaml);
+    const auto seconds = (juce::Time::getMillisecondCounterHiRes() - started) / 1000.0;
+    INFO (result.getErrorMessage());
+    REQUIRE (result.wasOk());
+    REQUIRE (yaml.existsAsFile());
+
+    // Every sample the packaged variant manifest lists must have been extracted.
+    const auto kitDir = yaml.getParentDirectory();
+    const auto manifest = juce::JSON::parse (kitDir.getChildFile ("flamkit-variant.json"));
+    int listed = 0, missing = 0;
+    if (auto* files = manifest["files"].getDynamicObject())
+        for (const auto& prop : files->getProperties())
+        {
+            ++listed;
+            if (! kitDir.getChildFile (prop.name.toString()).existsAsFile())
+                ++missing;
+        }
+    WARN ("installed " << kit.variants[0].sizeBytes << " byte archive in " << seconds
+          << " s: " << listed << " samples listed, " << missing << " missing; kit file "
+          << yaml.getFullPathName());
+    CHECK (listed > 0);
+    CHECK (missing == 0);
+    CHECK (mgr.getInstalledVariants ("release-check").size() == 1);
+
+    installRoot.deleteRecursively();
+}
