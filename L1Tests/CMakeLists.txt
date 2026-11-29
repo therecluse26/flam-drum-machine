@@ -17,7 +17,9 @@ set(FLAM_L1_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/Source/DSP/CompressorProcessor.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/LimiterProcessor.cpp
     ${CMAKE_SOURCE_DIR}/Source/FlamForge/OfflineTransientDetector.cpp
-    ${CMAKE_SOURCE_DIR}/Source/FlamForge/CaptureEngine.cpp)
+    ${CMAKE_SOURCE_DIR}/Source/FlamForge/CaptureEngine.cpp
+    ${CMAKE_SOURCE_DIR}/Source/FlamForge/LayerSynth.cpp
+    ${CMAKE_SOURCE_DIR}/Source/FlamForge/KitExporter.cpp)
 
 juce_add_console_app(FlamL1Tests PRODUCT_NAME "FlamL1Tests")
 
@@ -25,6 +27,7 @@ target_sources(FlamL1Tests
     PRIVATE
         L1Main.cpp              # Entry point with juce::initialiseJuce_NonGUI()
         FlamKitLoaderTest.cpp
+        KitPortabilityTest.cpp
         VoiceManagerTest.cpp
         DSPTest.cpp
         OfflineTransientDetectorTest.cpp

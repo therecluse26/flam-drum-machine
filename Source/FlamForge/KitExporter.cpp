@@ -146,7 +146,9 @@ ExportResult exportKit (const juce::String& kitName,
                 return result;
             }
 
-            layer.sampleFile = wavFile;   // absolute path; loader handles abs paths
+            // In memory the kit holds absolute files; saveKit() writes them relative
+            // to flamkit.yaml so the exported folder can be moved or shared.
+            layer.sampleFile = wavFile;
             ++wavCount;
         }
 
@@ -182,6 +184,9 @@ ExportResult exportKit (const juce::String& kitName,
         return result;
     }
 
+    for (const auto& file : loader.getNonPortablePaths())
+        result.nonPortablePaths.add (file.getFullPathName());
+
     // --- reload to validate the round-trip ---------------------------------
     auto reloaded = loader.loadKit (kitYaml);
     if (reloaded == nullptr)
@@ -199,6 +204,12 @@ ExportResult exportKit (const juce::String& kitName,
                     + juce::String (reloaded->getDrumPieceCount()) + " piece(s), "
                     + juce::String (wavCount) + " sample(s), "
                     + juce::String (reloaded->getTotalSampleCount()) + " layer(s).";
+
+    if (! result.nonPortablePaths.isEmpty())
+        result.message << " Warning: " << juce::String (result.nonPortablePaths.size())
+                       << " file(s) lie outside the kit folder and were saved as absolute paths,"
+                          " so the kit will not load if it is moved or shared (first: "
+                       << result.nonPortablePaths[0] << ").";
     return result;
 }
 

@@ -263,7 +263,7 @@ Equal-power panning formula in `Mixer`. Panning state exposed as `std::atomic<fl
 
 ### flamkit.yaml ✅
 
-Primary kit definition format. Human-readable, version-controllable, community-editable.
+The only kit definition format. Human-readable, version-controllable, community-editable. Every key, its default and its effect on playback are specified in [FeatureSpecs/FlamKitFormat.md](FeatureSpecs/FlamKitFormat.md).
 
 ```
 MyKit/
@@ -279,12 +279,13 @@ MyKit/
 
 ```
 DrumKit
-├── name, author, version, description, tags
-├── channelNames: vector<String>        ← mic channel names for DAW bus labels
+├── formatVersion                       ← version the file declared (1 when absent)
+├── name, author, version, description, coverImageFile, tags
+├── channelNames: vector<String>        ← mic channel names for mixer strip labels
 ├── GlobalSettings { masterGain, maxPolyphony, useRoundRobin, defaultHumanization }
 └── pieces: vector<DrumPiece>
     ├── name, midiNote
-    ├── micChannels: vector<MicChannel> { name, gain, pan, delay }
+    ├── micChannels                     ← never parsed or written; always empty
     └── articulations: vector<Articulation>
         ├── name, chokeGroup, ADSR params
         └── layers: vector<SampleLayer>
@@ -296,12 +297,12 @@ DrumKit
 
 ### Parsing (`Source/Formats/FlamKitLoader.cpp`)
 
-| Format | Status | Notes |
-|--------|--------|-------|
-| YAML (`.yaml`, `.yml`) | ✅ (conditional) | Requires yaml-cpp at configure time (`FLAM_YAML_SUPPORT=1`). Without it, `FlamKitLoader` reports an error. |
-| JSON (`.json`) | 🟡 | Code exists (`parseJsonKit()`); JSON path compiles and links. Primarily used in test fixtures. |
+| Operation | Notes |
+|-----------|-------|
+| `loadKit()` | Reads `.yaml` / `.yml` only; any other extension is an error. Checks `formatVersion` first and refuses newer versions. Resolves sample and cover paths (relative with `/` or `\`, or legacy absolute) to absolute `juce::File`s. Does not open the audio files. |
+| `saveKit()` | Writes `formatVersion: FLAMKIT_FORMAT_VERSION` and every persisted field. Files inside the kit folder are written as relative `/` paths; files outside it as absolute paths, reported by `getNonPortablePaths()`. |
 
-**yaml-cpp is optional:** The CMake build finds it via `pkg-config`. Without it, YAML loading is disabled and a diagnostic message is printed. Build with `nix-shell` on NixOS, or install `yaml-cpp-dev` on Debian/Ubuntu, to enable YAML support.
+**yaml-cpp is always available:** CMake looks for it with `pkg-config` (`nix-shell` on NixOS, `yaml-cpp-dev` on Debian/Ubuntu) and otherwise fetches it with FetchContent, so `FLAM_YAML_SUPPORT=1` is set in every normal build. The `#ifdef` fallbacks in `FlamKitLoader.cpp` only report an error.
 
 ---
 
