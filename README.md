@@ -147,7 +147,7 @@ MyDrumKit/
 
 **FlamForge Release:** v1.0 (basic workflow), v1.1 (advanced features)
 
-See [Resources/Kits/README.md](Resources/Kits/README.md) for the kit format specification.
+The kit format is specified in [FeatureSpecs/FlamKitFormat.md](FeatureSpecs/FlamKitFormat.md). [Resources/Kits/README.md](Resources/Kits/README.md) is a quick start for kit authors.
 
 ---
 
@@ -164,7 +164,7 @@ Source/
 │   ├── SampleStreamingManager     # 100ms preload + background disk streaming ✅
 │   └── Mixer                      # Per-channel mixer with FX chain 🟡
 ├── Formats/
-│   └── FlamKitLoader              # flamkit.yaml / .json parser ✅
+│   └── FlamKitLoader              # flamkit.yaml parser and writer ✅
 ├── DSP/
 │   ├── SimpleEQ / SimpleCompressor      # Master bus EQ + compressor ✅
 │   ├── TenBandGraphicEQ / SaturationProcessor / CompressorProcessor / LimiterProcessor  # Per-channel FX (via Mixer) ✅
@@ -209,7 +209,7 @@ Source/
 | Velocity Layers | Unlimited |
 | Round Robins | Unlimited per layer |
 | Choke Groups | 16 groups |
-| Articulations | Unlimited per piece |
+| Articulations | First per piece plays (others load but are not triggered yet) |
 | **MIDI** | |
 | MIDI Range | 0-127 (GM compatible) |
 | Automation | All parameters |
