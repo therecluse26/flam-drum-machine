@@ -313,9 +313,11 @@ void Lifecycle::writeState(juce::ValueTree& sessionTree) const
     }
     else
     {
-        // A variant switch keeps every strip, so the live mixer is the session's mixer.
+        // A variant switch keeps every strip, so the live mixer is the session's mixer. A load,
+        // or a restore of a session saved without mixer state, gives the new kit fresh strips:
+        // the live ones belong to the previous kit and must not be saved with the new one.
         mixerState = processor.perChannelMixer->getState();
-        if (session.inFlight == Request::Kind::Load)
+        if (session.inFlight == Request::Kind::Load || session.inFlight == Request::Kind::Restore)
             mixerState = withoutChannels(mixerState);
     }
 

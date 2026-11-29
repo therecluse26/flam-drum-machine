@@ -666,6 +666,80 @@ TEST_CASE("Saving while a restore is in flight keeps the pending state", "[plugi
     checkSessionRestored(third, 4);
 }
 
+TEST_CASE("Saving while a restore without mixer state is in flight drops the old strips",
+          "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto kitA = writeKit(scratch.root, "kit-a", "Kit A", 2);
+    const auto kitB = writeKit(scratch.root, "kit-b", "Kit B", 4);
+
+    // A session (hand-made, or from another tool) with a kit but no MixerState.
+    juce::MemoryBlock noMixer;
+    {
+        auto tree = stateTree(makeSession(kitB, 4));
+        tree.removeChild(tree.getChildWithName("MixerState"), nullptr);
+        if (const auto xml = tree.createXml())
+            juce::AudioProcessor::copyXmlToBinary(*xml, noMixer);
+    }
+
+    juce::WaitableEvent entered, release;
+    std::atomic<bool> hold { false };
+    FlamAudioProcessor p;
+    p.setKitLocations({ [] { return juce::File(); },
+                        [&] {
+                            if (hold.load())
+                            {
+                                entered.signal();
+                                release.wait(kLoadTimeoutMs);
+                            }
+                            return juce::Array<juce::File>();
+                        } });
+    prepare(p);
+    loadAndWait(p, kitA);
+    for (int ch = 0; ch < 2; ++ch)
+        applyChannel(*p.getMixer(), ch, sessionValues(ch));  // kit A's strips, all changed
+
+    hold.store(true);
+    restore(p, noMixer);
+    REQUIRE(entered.wait(kLoadTimeoutMs));
+    const auto early = save(p);
+    release.signal();
+    REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+
+    const auto earlyTree = stateTree(early);
+    CHECK(earlyTree.getChildWithName("Kit").getProperty("path").toString() == kitB.getFullPathName());
+    const auto mixerState = earlyTree.getChildWithName("MixerState");
+    REQUIRE(mixerState.isValid());
+    CHECK_FALSE(mixerState.getChildWithName("Channel").isValid());
+
+    // Kit B got fresh strips, and so does the early save when it is opened.
+    hold.store(false);
+    auto checkFresh = [](const Mixer& mixer, int ch) {
+        INFO("channel " << ch);
+        CHECK(mixer.getChannelOutput(ch) == Mixer::OutputDestination::MainMix);
+        CHECK(mixer.getChannelVolume(ch) == near(0.0f));
+        CHECK(mixer.getChannelPan(ch) == near(0.0f));
+        CHECK_FALSE(mixer.isChannelSolo(ch));
+        CHECK_FALSE(mixer.isChannelMute(ch));
+        CHECK_FALSE(mixer.isChannelEQEnabled(ch));
+        CHECK_FALSE(mixer.isChannelSaturationEnabled(ch));
+        CHECK_FALSE(mixer.isChannelCompressorEnabled(ch));
+    };
+    FlamAudioProcessor reopened;
+    reopened.setKitLocations(locations());
+    restore(reopened, early);
+    prepare(reopened);
+    REQUIRE(reopened.waitForKitLoad(kLoadTimeoutMs));
+    CHECK(reopened.getKitSnapshot().file == kitB);
+    REQUIRE(reopened.getMixer()->getNumChannels() == 4);
+    for (int ch = 0; ch < 4; ++ch)
+    {
+        checkFresh(*p.getMixer(), ch);
+        checkFresh(*reopened.getMixer(), ch);
+    }
+}
+
 TEST_CASE("Restored state wins over the default kit, per instance", "[plugin][state]")
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
