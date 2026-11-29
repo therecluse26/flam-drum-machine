@@ -288,6 +288,9 @@ void configure(flam::FlamEngine& engine, const RenderOptions& options)
 Render render(const juce::File& kitFile, const std::vector<Event>& events, juce::int64 total,
               const RenderOptions& options)
 {
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     configure(engine, options);
     engine.prepareToPlay(options.hostRate, options.blockSize);
@@ -523,6 +526,9 @@ bool waitFor(const std::function<bool()>& done, int timeoutMs = 60000)
 /** One engine driven step by step: play, wait, change rate, play again. */
 struct Rig
 {
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     RenderOptions options;
     long long heapCalls{0};
@@ -735,6 +741,9 @@ TEST_CASE("Heap-call counter sees allocations made inside an audio-thread scope"
 TEST_CASE("Stream pool is sized from the kit: one ring per voice slot", "[streaming]")
 {
     LongSampleKit fixture;
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     engine.prepareToPlay(HOST_RATE, 512);
     engine.loadKit(fixture.kit);

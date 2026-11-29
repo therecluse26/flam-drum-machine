@@ -92,6 +92,9 @@ static juce::AudioBuffer<float> readGolden(const juce::String& path,
 static juce::AudioBuffer<float> renderFixtureKit()
 {
     // Set up the engine in offline/test mode
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     engine.setOfflineMode(true);   // load full samples, no 5ms-preload truncation
     engine.seedRNG(RENDER_SEED);   // deterministic round-robin + humanization
