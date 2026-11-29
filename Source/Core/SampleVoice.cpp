@@ -298,10 +298,27 @@ juce::int64 SampleVoice::availableEnd(juce::int64 frameEnd, const RenderContext&
     return juce::jmax(preloadFrames, available);
 }
 
+namespace {
+
+/** dest[i] += src[i] * gains[i], with the product and the sum each rounded on their own.
+
+    Not juce::FloatVectorOperations::addWithMultiply: its vector body, its scalar tail and
+    (on macOS) vDSP need not round alike, so a sample's value would depend on where a host
+    block boundary happened to fall. This file is built with floating-point contraction
+    off (see CMakeLists.txt), which keeps every element's result the same however the
+    compiler vectorises the loop. The buffers never overlap. */
+inline void addScaled(float* __restrict dest, const float* __restrict src,
+                      const float* __restrict gains, int count) noexcept
+{
+    for (int i = 0; i < count; ++i)
+        dest[i] += src[i] * gains[i];
+}
+
+} // namespace
+
 void SampleVoice::mix(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
                       const RenderContext& context)
 {
-    using FVO = juce::FloatVectorOperations;
     const float* gains = context.gainScratch;
     const juce::int64 first = hostPos;
     const juce::int64 end = hostPos + n;
@@ -312,8 +329,8 @@ void SampleVoice::mix(juce::AudioBuffer<float>& out, int numOut, int outStart, i
     {
         const int count = static_cast<int>(preloadEnd - first);
         for (int ch = 0; ch < numOut; ++ch)
-            FVO::addWithMultiply(out.getWritePointer(ch, outStart),
-                                 preload->getReadPointer(ch, static_cast<int>(first)), gains, count);
+            addScaled(out.getWritePointer(ch, outStart),
+                      preload->getReadPointer(ch, static_cast<int>(first)), gains, count);
     }
 
     // Streamed remainder, one span per contiguous ring region
@@ -332,8 +349,8 @@ void SampleVoice::mix(juce::AudioBuffer<float>& out, int numOut, int outStart, i
         const int offset = static_cast<int>(frame - first);
 
         for (int ch = 0; ch < numRing; ++ch)
-            FVO::addWithMultiply(out.getWritePointer(ch, outStart + offset),
-                                 streamer->getRingChannel(streamSlot, ch) + index, gains + offset, count);
+            addScaled(out.getWritePointer(ch, outStart + offset),
+                      streamer->getRingChannel(streamSlot, ch) + index, gains + offset, count);
         frame += count;
     }
 }
