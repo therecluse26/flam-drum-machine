@@ -193,6 +193,26 @@ void Lifecycle::requestDefaultIfIdle()
     processor.sendChangeMessage();
 }
 
+void Lifecycle::applyMasterState(const juce::ValueTree& mixerState)
+{
+    if (!mixerState.isValid())
+        return;
+    const auto master = withoutChannels(mixerState.createCopy());
+
+    // mixerConfigMutex first: a reconfiguration (which applies a pending state) waits for us,
+    // so a restore that arrives meanwhile is applied after, and its newer settings win.
+    const std::lock_guard<std::mutex> configLock(mixerConfigMutex);
+    {
+        const std::lock_guard<std::mutex> lock(sessionMutex);
+        if (session.pendingMixerState.isValid())
+        {
+            session.pendingMixerState.copyPropertiesFrom(master, nullptr);
+            return;
+        }
+    }
+    processor.perChannelMixer->setState(master);  // master settings only: no Channel nodes
+}
+
 void Lifecycle::setHostSampleRate(double sampleRate)
 {
     if (sampleRate <= 0.0)

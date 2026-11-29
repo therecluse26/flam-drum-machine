@@ -66,6 +66,11 @@ public:
         state, no user load). Reads the default from KitLocations on the calling thread. */
     void requestDefaultIfIdle();
 
+    /** Session restore without a kit: apply the master section of mixerState (limiter,
+        saturation, ...) and leave the channel strips, which belong to whatever kit is loaded,
+        alone. A restore still in flight takes these master settings with it. */
+    void applyMasterState(const juce::ValueTree& mixerState);
+
     /** prepareToPlay's rate. When it differs from the last one and the session's kit has an
         installed sibling at the new rate, switches to it. No file I/O on the calling thread. */
     void setHostSampleRate(double sampleRate);

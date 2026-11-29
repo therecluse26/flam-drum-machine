@@ -402,7 +402,9 @@ void FlamAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
 
     if (reference.isEmpty())
     {
-        // The session never chose a kit: keep the current one, or start the default.
+        // The session never chose a kit: keep the current one, or start the default. Its
+        // master section still applies (channel strips belong to a kit, and it had none).
+        kitLifecycle->applyMasterState(session.getChildWithName("MixerState"));
         kitLifecycle->requestDefaultIfIdle();
         return;
     }

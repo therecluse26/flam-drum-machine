@@ -405,6 +405,95 @@ TEST_CASE("Legacy APVTS-only state restores without error", "[plugin][state]")
     CHECK(restored.getKitSnapshot().file == defaultKit);
 }
 
+TEST_CASE("A session without a kit still restores its master section", "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto kitA = writeKit(scratch.root, "kit-a", "Kit A", 2);
+    const auto kitB = writeKit(scratch.root, "kit-b", "Kit B", 4);
+
+    // Limiter and saturation live only in the mixer state (no parameters mirror them). The
+    // values differ from makeSession()'s, so the newer state is seen to win.
+    juce::MemoryBlock kitless;
+    {
+        FlamAudioProcessor source;
+        source.setKitLocations(locations());
+        prepare(source);
+        REQUIRE(source.waitForKitLoad(kLoadTimeoutMs));
+        auto& mixer = *source.getMixer();
+        mixer.setMasterLimiterEnabled(true);
+        mixer.setMasterLimiterThreshold(-0.25f);
+        mixer.setMasterLimiterRelease(300.0f);
+        mixer.setMasterSaturationEnabled(true);
+        mixer.setMasterSaturationAmount(0.3f);
+        mixer.setMasterSaturationMode(1);
+        kitless = save(source);
+    }
+    REQUIRE_FALSE(stateTree(kitless).getChildWithName("Kit").isValid());
+
+    auto checkKitlessMaster = [](FlamAudioProcessor& p) {
+        const auto& mixer = *p.getMixer();
+        CHECK(mixer.isMasterLimiterEnabled());
+        CHECK(mixer.getMasterLimiterThreshold() == Approx(-0.25f));
+        CHECK(mixer.getMasterLimiterRelease() == Approx(300.0f));
+        CHECK(mixer.isMasterSaturationEnabled());
+        CHECK(mixer.getMasterSaturationAmount() == Approx(0.3f));
+        CHECK(mixer.getMasterSaturationMode() == 1);
+    };
+
+    SECTION("no kit anywhere")
+    {
+        FlamAudioProcessor p;
+        p.setKitLocations(locations());
+        restore(p, kitless);
+        prepare(p);
+        REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+        CHECK(p.getKitSnapshot().status == KitStatus::None);
+        checkKitlessMaster(p);
+    }
+
+    SECTION("the default kit starts and keeps them")
+    {
+        FlamAudioProcessor p;
+        p.setKitLocations(locations(kitA));
+        restore(p, kitless);
+        prepare(p);
+        REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+        CHECK(p.getKitSnapshot().file == kitA);
+        checkKitlessMaster(p);
+
+        FlamAudioProcessor again;  // and they survive the next save
+        again.setKitLocations(locations());
+        restore(again, save(p));
+        prepare(again);
+        REQUIRE(again.waitForKitLoad(kLoadTimeoutMs));
+        checkKitlessMaster(again);
+    }
+
+    SECTION("a restore in flight keeps its kit and takes the newer master section")
+    {
+        juce::WaitableEvent entered, release;
+        FlamAudioProcessor p;
+        p.setKitLocations({ [] { return juce::File(); },
+                            [&] {
+                                entered.signal();
+                                release.wait(kLoadTimeoutMs);
+                                return juce::Array<juce::File>();
+                            } });
+        restore(p, makeSession(kitB, 4));
+        REQUIRE(entered.wait(kLoadTimeoutMs));
+        restore(p, kitless);
+        release.signal();
+        prepare(p);
+        REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+        CHECK(p.getKitSnapshot().file == kitB);
+        REQUIRE(p.getMixer()->getNumChannels() == 4);
+        checkKitlessMaster(p);
+        for (int ch = 0; ch < 4; ++ch)
+            checkChannel(*p.getMixer(), ch, sessionValues(ch));  // the restore's strips
+    }
+}
+
 TEST_CASE("A missing kit is reported and its reference and mixer state survive a save",
           "[plugin][state]")
 {
