@@ -27,6 +27,8 @@ target_sources(flam-tests
         determinism_test.cpp    # FLA-53 / CTEST-2
         GoldenRenderTest.cpp    # FLA-56 / CTEST-5
         kit_demo_test.cpp       # flam-demo role mapping + sequence generation
+        engine_streaming_test.cpp   # streaming, sample-accurate timing, one-shot hits
+        AudioThreadAllocations.cpp  # heap-call counter for audio-thread scopes
         ${FLAM_DEMO_SOURCES}
         ${FLAM_ENGINE_SOURCES})
 
