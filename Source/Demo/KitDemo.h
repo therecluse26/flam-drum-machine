@@ -148,7 +148,8 @@ struct LintIssue
 };
 
 /** Problems visible from the kit definition alone: missing sample files, MIDI notes
- *  claimed twice, velocities no layer covers, hi-hats that don't choke each other. */
+ *  claimed twice, velocities no layer covers, envelopes that fade the recording,
+ *  hi-hats that don't choke each other. */
 std::vector<LintIssue> lintKit(const DrumKit& kit);
 
 } // namespace demo

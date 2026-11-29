@@ -76,17 +76,23 @@ _DG_CHANNEL_NAMES = {
     "Room_R":       "Room-R",
 }
 
-# ADSR defaults by instrument name keyword
+# Envelope defaults by instrument name keyword.
+#
+# Drum samples are complete recordings that already contain their own decay, so the
+# envelope must not shape them: decay is 0 and sustain is 1.0 for every instrument.
+# A sustain below 1.0 fades the recording on every hit (a crash at sustain 0.2 ends
+# up 14 dB down once the decay time has elapsed). Only the release differs per
+# instrument - it is how quickly a choked or released hit dies away.
 _ADSR_TABLE = [
-    (["kick", "kdrum", "bass_drum"],       0.0,  0.0,  0.5,  0.0, 0.20),
-    (["snare"],                             0.0,  0.0,  0.4,  0.0, 0.15),
-    (["hihat_open", "hh_open"],             0.0,  0.0,  1.2,  0.0, 0.40),
-    (["hihat", "hh"],                       0.0,  0.0,  0.1,  0.0, 0.05),
-    (["tom"],                               0.0,  0.0,  0.65, 0.0, 0.22),
-    (["crash"],                             0.0,  0.0,  3.5,  0.0, 1.50),
-    (["ride_bell"],                         0.0,  0.0,  3.0,  0.0, 1.20),
-    (["ride"],                              0.0,  0.0,  2.5,  0.0, 1.00),
-    (["cymbal"],                            0.0,  0.0,  3.0,  0.0, 1.20),
+    (["kick", "kdrum", "bass_drum"],       0.0,  0.0,  0.0,  1.0, 0.20),
+    (["snare"],                             0.0,  0.0,  0.0,  1.0, 0.15),
+    (["hihat_open", "hh_open"],             0.0,  0.0,  0.0,  1.0, 0.40),
+    (["hihat", "hh"],                       0.0,  0.0,  0.0,  1.0, 0.05),
+    (["tom"],                               0.0,  0.0,  0.0,  1.0, 0.22),
+    (["crash"],                             0.0,  0.0,  0.0,  1.0, 1.50),
+    (["ride_bell"],                         0.0,  0.0,  0.0,  1.0, 1.20),
+    (["ride"],                              0.0,  0.0,  0.0,  1.0, 1.00),
+    (["cymbal"],                            0.0,  0.0,  0.0,  1.0, 1.20),
 ]
 
 def _adsr_for(name: str):
@@ -94,7 +100,7 @@ def _adsr_for(name: str):
     for keywords, att, hld, dcy, sus, rel in _ADSR_TABLE:
         if any(k in n for k in keywords):
             return att, hld, dcy, sus, rel
-    return 0.0, 0.0, 0.3, 0.0, 0.10
+    return 0.0, 0.0, 0.0, 1.0, 0.10
 
 
 def _pretty_name(raw: str) -> str:
@@ -127,7 +133,7 @@ def _layer(sample_file, vel_min, vel_max, gain=1.0, rr_group=0):
         "roundRobinGroup": int(rr_group),
     }
 
-def _articulation(name, layers, choke=-1, att=0.0, hld=0.0, dcy=0.3, sus=0.0, rel=0.1):
+def _articulation(name, layers, choke=-1, att=0.0, hld=0.0, dcy=0.0, sus=1.0, rel=0.1):
     return {
         "name":         name,
         "chokeGroup":   choke,
@@ -512,8 +518,10 @@ def parse_sfz(
         gain_db = float(ops.get("volume", 0.0))
         gain = 10 ** (gain_db / 20.0)
 
+        # SFZ defaults: no decay stage and 100% sustain, i.e. the sample plays as recorded.
         att  = float(ops.get("ampeg_attack",  0.0))
-        dcy  = float(ops.get("ampeg_decay",   0.3))
+        dcy  = float(ops.get("ampeg_decay",   0.0))
+        sus  = float(ops.get("ampeg_sustain", 100.0)) / 100.0
         rel  = float(ops.get("ampeg_release", 0.1))
 
         layer = _layer(sample, vel_min, vel_max, gain=gain, rr_group=rr_group)
@@ -524,7 +532,7 @@ def parse_sfz(
             pieces_map[midi_note] = {
                 "name":    piece_name,
                 "layers":  [],
-                "att": att, "dcy": dcy, "rel": rel,
+                "att": att, "dcy": dcy, "sus": sus, "rel": rel,
             }
         pieces_map[midi_note]["layers"].append(layer)
 
@@ -534,8 +542,10 @@ def parse_sfz(
         # Override with SFZ envelope if present (non-zero)
         if info["att"] > 0:
             att = info["att"]
-        if info["dcy"] > 0:
+        # A decay only shapes the sound when the SFZ also lowers the sustain level.
+        if info["sus"] < 1.0:
             dcy = info["dcy"]
+            sus = max(0.0, info["sus"])
         if info["rel"] > 0:
             rel = info["rel"]
         art = _articulation("Main", info["layers"], att=att, hld=hld, dcy=dcy, sus=sus, rel=rel)

@@ -884,6 +884,23 @@ std::vector<LintIssue> lintKit(const DrumKit& kit)
             report(Severity::Info, "'" + piece.name + "' defines " + juce::String(static_cast<int>(piece.articulations.size()))
                                    + " articulations - the engine currently plays only the first");
 
+        // A sustain level below 1.0 fades the recording on every hit, on top of the decay
+        // the sample already contains. Heard as a level drop at a fixed time into long tails.
+        if (! piece.articulations.empty())
+        {
+            const auto& envelope = piece.articulations.front();
+            if (envelope.sustainLevel < 0.999f)
+            {
+                const auto target = envelope.sustainLevel <= 0.0f
+                    ? juce::String("silence")
+                    : juce::String(juce::roundToInt(envelope.sustainLevel * 100.0f)) + "% ("
+                          + juce::String(20.0 * std::log10(static_cast<double>(envelope.sustainLevel)), 1) + " dB)";
+                report(Severity::Warning, "'" + piece.name + "' envelope fades each hit to " + target + " over "
+                                          + juce::String(envelope.decayTime, 2)
+                                          + " s - set sustainLevel to 1.0 to play the samples as recorded");
+            }
+        }
+
         int missing = 0, total = 0;
         juce::String firstMissing;
         for (const auto& articulation : piece.articulations)

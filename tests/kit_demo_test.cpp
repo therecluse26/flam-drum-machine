@@ -279,3 +279,32 @@ TEST_CASE("Lint reports kit-definition problems", "[demo][lint]")
     CHECK(mentions("shares no choke group", Severity::Warning));
     CHECK(mentions("'Snare'", Severity::Info));
 }
+
+TEST_CASE("Lint flags envelopes that fade the recording", "[demo][lint]")
+{
+    flam::DrumKit kit;
+    kit.name = "Faded";
+    kit.pieces = { makePiece("Kick", 36), makePiece("Crash", 49), makePiece("Tom", 45) };
+
+    // Kick keeps the loader's neutral default (sustain 1.0).
+    kit.pieces[1].articulations[0].decayTime = 2.0f;
+    kit.pieces[1].articulations[0].sustainLevel = 0.2f;
+    kit.pieces[2].articulations[0].decayTime = 0.5f;
+    kit.pieces[2].articulations[0].sustainLevel = 0.0f;
+
+    int fadeWarnings = 0;
+    bool crashFlagged = false, tomFlagged = false;
+    for (const auto& issue : flam::demo::lintKit(kit))
+    {
+        if (! issue.message.contains("envelope fades each hit"))
+            continue;
+        ++fadeWarnings;
+        CHECK(issue.severity == flam::demo::LintIssue::Severity::Warning);
+        crashFlagged = crashFlagged || issue.message.contains("'Crash' envelope fades each hit to 20% (-14.0 dB) over 2.00 s");
+        tomFlagged   = tomFlagged   || issue.message.contains("'Tom' envelope fades each hit to silence over 0.50 s");
+    }
+
+    CHECK(fadeWarnings == 2);
+    CHECK(crashFlagged);
+    CHECK(tomFlagged);
+}
