@@ -44,18 +44,25 @@ void FlamEngine::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer
 {
     juce::ScopedNoDenormals noDenormals;
 
-    const int numSamples = buffer.getNumSamples();
+    const int numSamples = juce::jmin(buffer.getNumSamples(), internalBuffer.getNumSamples());
+    internalBuffer.clear();
 
+    // Render up to each event, then apply it. A note-on at offset k sounds at exactly k,
+    // and the choke, retrigger release or steal fade it causes starts there too.
+    int rendered = 0;
     for (const auto metadata : midiMessages)
     {
-        const auto message = metadata.getMessage();
-        const auto samplePosition = metadata.samplePosition;
-        handleMidiEvent(message, samplePosition);
+        const int eventPos = juce::jlimit(0, juce::jmax(0, numSamples - 1), metadata.samplePosition);
+        if (eventPos > rendered)
+        {
+            voiceManager->renderNextBlock(internalBuffer, rendered, eventPos - rendered);
+            rendered = eventPos;
+        }
+        handleMidiEvent(metadata.getMessage());
     }
 
-    // Clear internal buffer and render drum voices to full multi-channel output
-    internalBuffer.clear();
-    voiceManager->renderNextBlock(internalBuffer, 0, numSamples);
+    if (rendered < numSamples)
+        voiceManager->renderNextBlock(internalBuffer, rendered, numSamples - rendered);
 
     // Zero the legacy stereo output — callers use getMultiChannelBuffer() instead.
     // All post-render processing (EQ, compression, gain, mixing) lives in the Mixer layer.
@@ -90,21 +97,14 @@ void FlamEngine::setLatencyCompensation(int samples)
     latencyCompensation.store(std::max(0, samples));
 }
 
-void FlamEngine::handleMidiEvent(const juce::MidiMessage& message, int samplePosition)
+void FlamEngine::handleMidiEvent(const juce::MidiMessage& message)
 {
+    // Note-off is ignored: a drum hit is one-shot and plays its whole sample unless a
+    // choke group, a same-note retrigger or a voice steal stops it.
     if (message.isNoteOn())
     {
-        const int note = message.getNoteNumber();
-        float velocity = message.getVelocity() / 127.0f;
-        
-        velocity = applyHumanization(velocity);
-        
-        voiceManager->triggerNote(note, velocity, samplePosition);
-    }
-    else if (message.isNoteOff())
-    {
-        const int note = message.getNoteNumber();
-        voiceManager->releaseNote(note, samplePosition);
+        const float velocity = applyHumanization(message.getVelocity() / 127.0f);
+        voiceManager->triggerNote(message.getNoteNumber(), velocity, 0);   // already at the event
     }
 }
 
@@ -113,7 +113,12 @@ float FlamEngine::applyHumanization(float velocity)
     const float humanizationFactor = humanization.load();
     if (humanizationFactor > 0.0f)
     {
-        const float randomOffset = (randomGenerator.nextFloat() - 0.5f) * 2.0f * humanizationFactor * 0.1f;
+        float random;
+        {
+            const juce::SpinLock::ScopedLockType lock(randomLock);
+            random = randomGenerator.nextFloat();
+        }
+        const float randomOffset = (random - 0.5f) * 2.0f * humanizationFactor * 0.1f;
         velocity = juce::jlimit(0.0f, 1.0f, velocity + randomOffset);
     }
     return velocity;
@@ -127,13 +132,27 @@ void FlamEngine::triggerNote(int midiNote, float velocity, int sampleOffset)
 
 void FlamEngine::seedRNG(uint64_t seed) noexcept
 {
-    randomGenerator = juce::Random(static_cast<juce::int64>(seed));
+    {
+        const juce::SpinLock::ScopedLockType lock(randomLock);
+        randomGenerator = juce::Random(static_cast<juce::int64>(seed));
+    }
     voiceManager->seedRNG(seed);
 }
 
 void FlamEngine::setOfflineMode(bool offline)
 {
     voiceManager->setOfflineMode(offline);
+}
+
+void FlamEngine::setNonRealtime(bool isNonRealtime) noexcept
+{
+    AudioProcessorGraph::setNonRealtime(isNonRealtime);
+    voiceManager->setNonRealtime(isNonRealtime);
+}
+
+uint64_t FlamEngine::getStreamUnderrunCount() const noexcept
+{
+    return voiceManager->getStreamUnderrunCount();
 }
 
 bool FlamEngine::isKitLoaded() const

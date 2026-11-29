@@ -4,11 +4,18 @@
 
 #include "SampleStreamingManager.h"
 #include "../Formats/FlamKitLoader.h"
+#include <limits>
 
 namespace flam {
 
-SampleStreamingManager::SampleStreamingManager()
-    : juce::Thread("SampleStreaming")
+namespace {
+constexpr int IDLE_WAIT_MS = 2;  // disk thread poll interval when no ring needs data
+}
+
+SampleStreamingManager::SampleStreamingManager(int slotCount)
+    : juce::Thread("FlamDiskStreamer")
+    , numSlots(juce::jmax(0, slotCount))
+    , slots(std::make_unique<Slot[]>(static_cast<size_t>(juce::jmax(0, slotCount))))
 {
     formatManager.registerBasicFormats();
 }
@@ -18,124 +25,304 @@ SampleStreamingManager::~SampleStreamingManager()
     stopThread(2000);
 }
 
-void SampleStreamingManager::prepareToPlay(double newSampleRate, int newBlockSize)
+void SampleStreamingManager::prepareToPlay(double, int)
 {
-    sampleRate = newSampleRate;
-    blockSize = newBlockSize;
+    startDiskThread();
+}
 
-    // Start streaming thread if not already running
+void SampleStreamingManager::startDiskThread()
+{
+    // The audio thread never wakes the disk thread (signalling takes a lock); it polls.
     if (!isThreadRunning())
         startThread(juce::Thread::Priority::high);
 }
 
 void SampleStreamingManager::releaseResources()
 {
-    // Clear all pending requests
-    requestFifo.reset();
-    dataFifo.reset();
+    // Streams are closed by VoiceManager; the thread and the pool stay for the next prepare.
 }
 
 int SampleStreamingManager::getPreloadSamples(double sr)
 {
-    // Calculate samples for PRELOAD_MS milliseconds
     return static_cast<int>((sr * PRELOAD_MS) / 1000.0);
 }
 
-int SampleStreamingManager::requestStream(const SampleLayer* layer, int voiceId, double startPosition)
+// ---- Pool ---------------------------------------------------------------------------
+
+std::unique_ptr<SampleStreamingManager::Pool> SampleStreamingManager::allocatePool(int numChannels) const
 {
-    if (!layer || voiceId < 0)
-        return -1;
+    auto newPool = std::make_unique<Pool>();
+    newPool->numChannels = juce::jlimit(0, MAX_CHANNELS, numChannels);
 
-    // Assign unique stream ID
-    const int streamId = nextStreamId.fetch_add(1);
-
-    // Try to add to request queue
-    int start1, size1, start2, size2;
-    requestFifo.prepareToWrite(1, start1, size1, start2, size2);
-
-    if (size1 > 0)
+    const size_t floats = static_cast<size_t>(numSlots) * static_cast<size_t>(newPool->numChannels)
+                        * static_cast<size_t>(RING_FRAMES);
+    if (floats > 0)
     {
-        auto& request = requestQueue[start1];
-        request.sampleFile = layer->sampleFile;  // copy path — never hold a raw SampleLayer ptr
-        request.voiceId = voiceId;
-        request.streamId = streamId;
-        request.startPosition = startPosition;
-        request.cancelled.store(false);
-
-        requestFifo.finishedWrite(1);
+        // Not zeroed: pages are first touched by the disk thread when it writes them, so a
+        // slot that never streams costs address space only, and the audio thread only ever
+        // reads frames the disk thread has already written.
+        newPool->data.malloc(floats);
+        newPool->bytes = floats * sizeof(float);
     }
-    // If queue is full, drop request (voice will play only preload portion)
-
-    return streamId;
+    return newPool;
 }
 
-void SampleStreamingManager::cancelStream(int voiceId)
+SampleStreamingManager::ServiceLock SampleStreamingManager::lockService()
 {
-    // Mark all pending requests for this voice as cancelled
-    const int numReady = requestFifo.getNumReady();
-    int start1, size1, start2, size2;
-    requestFifo.prepareToRead(numReady, start1, size1, start2, size2);
-
-    for (int i = 0; i < size1; ++i)
-    {
-        if (requestQueue[start1 + i].voiceId == voiceId)
-            requestQueue[start1 + i].cancelled.store(true);
-    }
-
-    for (int i = 0; i < size2; ++i)
-    {
-        if (requestQueue[start2 + i].voiceId == voiceId)
-            requestQueue[start2 + i].cancelled.store(true);
-    }
+    return ServiceLock(*this);
 }
 
-std::unique_ptr<SampleStreamingManager::StreamedData> SampleStreamingManager::getNextStreamedData()
+SampleStreamingManager::ServiceLock::ServiceLock(SampleStreamingManager& manager) : owner(manager)
 {
-    int start1, size1, start2, size2;
-    dataFifo.prepareToRead(1, start1, size1, start2, size2);
-
-    if (size1 > 0)
-    {
-        auto data = std::move(dataQueue[start1]);
-        dataFifo.finishedRead(1);
-        return data;
-    }
-
-    return nullptr;
+    owner.serviceLockRequests.fetch_add(1, std::memory_order_acq_rel);
+    owner.dataReady.signal();   // a non-realtime waiter rechecks now and gives up
+    owner.serviceMutex.lock();
 }
+
+SampleStreamingManager::ServiceLock::~ServiceLock()
+{
+    owner.serviceMutex.unlock();
+    owner.serviceLockRequests.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void SampleStreamingManager::swapPool(std::unique_ptr<Pool>& newPool) noexcept
+{
+    std::swap(pool, newPool);
+    poolChannels.store(pool ? pool->numChannels : 0, std::memory_order_relaxed);
+    poolBytes.store(pool ? pool->bytes : 0, std::memory_order_relaxed);
+}
+
+void SampleStreamingManager::clearReaderCache()
+{
+    readerCache.clear();
+}
+
+int SampleStreamingManager::getPoolChannels() const noexcept
+{
+    return poolChannels.load(std::memory_order_relaxed);
+}
+
+size_t SampleStreamingManager::getPoolBytes() const noexcept
+{
+    return poolBytes.load(std::memory_order_relaxed);
+}
+
+float* SampleStreamingManager::ringChannel(int slot, int channel) const noexcept
+{
+    return pool->data.get()
+         + (static_cast<size_t>(slot) * static_cast<size_t>(pool->numChannels) + static_cast<size_t>(channel))
+               * static_cast<size_t>(RING_FRAMES);
+}
+
+const float* SampleStreamingManager::getRingChannel(int slot, int channel) const noexcept
+{
+    return ringChannel(slot, channel);
+}
+
+// ---- Consumer side ------------------------------------------------------------------
+
+bool SampleStreamingManager::openStream(int slot, const SampleLayer& layer, juce::int64 startFrame,
+                                        juce::int64 endFrame, int numChannels,
+                                        double sourceFramesPerHostFrame) noexcept
+{
+    if (slot < 0 || slot >= numSlots || !pool || pool->numChannels <= 0
+        || numChannels <= 0 || endFrame <= startFrame)
+        return false;
+
+    auto& s = slots[static_cast<size_t>(slot)];
+    s.streaming.store(false, std::memory_order_release);
+    s.generation = (s.generation + 1) & GENERATION_MASK;
+
+    s.layer.store(&layer, std::memory_order_relaxed);
+    s.numChannels.store(juce::jmin(numChannels, pool->numChannels), std::memory_order_relaxed);
+    s.endFrame.store(endFrame, std::memory_order_relaxed);
+    s.readFloor.store(startFrame, std::memory_order_relaxed);
+    s.framesPerHostFrame.store(static_cast<float>(sourceFramesPerHostFrame), std::memory_order_relaxed);
+    // Release: a disk thread that sees this generation sees every field above.
+    s.writeHead.store(pack(s.generation, startFrame), std::memory_order_release);
+    s.streaming.store(true, std::memory_order_release);
+    return true;
+}
+
+void SampleStreamingManager::closeStream(int slot) noexcept
+{
+    if (slot < 0 || slot >= numSlots)
+        return;
+
+    auto& s = slots[static_cast<size_t>(slot)];
+    s.streaming.store(false, std::memory_order_release);
+    s.generation = (s.generation + 1) & GENERATION_MASK;
+    s.writeHead.store(pack(s.generation, 0), std::memory_order_release);
+}
+
+void SampleStreamingManager::setStreamEnd(int slot, juce::int64 endFrame) noexcept
+{
+    if (slot < 0 || slot >= numSlots)
+        return;
+
+    slots[static_cast<size_t>(slot)].endFrame.store(endFrame, std::memory_order_release);
+}
+
+void SampleStreamingManager::setReadPosition(int slot, juce::int64 frame) noexcept
+{
+    if (slot < 0 || slot >= numSlots)
+        return;
+
+    // Release: the disk thread may overwrite older frames only after we've read them.
+    slots[static_cast<size_t>(slot)].readFloor.store(frame, std::memory_order_release);
+}
+
+juce::int64 SampleStreamingManager::getAvailableEnd(int slot) const noexcept
+{
+    if (slot < 0 || slot >= numSlots)
+        return 0;
+
+    return frameOf(slots[static_cast<size_t>(slot)].writeHead.load(std::memory_order_acquire));
+}
+
+juce::int64 SampleStreamingManager::waitForFrames(int slot, juce::int64 frameEnd)
+{
+    auto available = getAvailableEnd(slot);
+    if (available >= frameEnd || slot < 0 || slot >= numSlots)
+        return available;
+
+    const auto& s = slots[static_cast<size_t>(slot)];
+    const auto generation = s.generation;
+    const auto startMs = juce::Time::getMillisecondCounter();
+
+    waitingConsumers.fetch_add(1, std::memory_order_acq_rel);
+    while (available < frameEnd
+           && s.failedGeneration.load(std::memory_order_acquire) != generation
+           && serviceLockRequests.load(std::memory_order_acquire) == 0
+           && juce::Time::getMillisecondCounter() - startMs < static_cast<juce::uint32>(NON_REALTIME_TIMEOUT_MS))
+    {
+        notify();             // wake the disk thread from its idle poll
+        dataReady.wait(2);
+        available = getAvailableEnd(slot);
+    }
+    waitingConsumers.fetch_sub(1, std::memory_order_acq_rel);
+    return available;
+}
+
+// ---- Disk thread --------------------------------------------------------------------
 
 void SampleStreamingManager::run()
 {
     while (!threadShouldExit())
     {
-        // Check for stream requests
-        int start1, size1, start2, size2;
-        requestFifo.prepareToRead(1, start1, size1, start2, size2);
-
-        if (size1 > 0)
+        bool didRead = false;
         {
-            // Don't finish the read yet - we need to check cancellation during processing
-            const auto& request = requestQueue[start1];
+            const std::lock_guard<std::mutex> service(serviceMutex);
+            didRead = serviceOneSlot();
+        }
 
-            if (!request.cancelled.load())
-            {
-                processStreamRequest(request);
-            }
-
-            requestFifo.finishedRead(1);
+        if (didRead)
+        {
+            if (waitingConsumers.load(std::memory_order_acquire) > 0)
+                dataReady.signal();
         }
         else
         {
-            // No requests - sleep briefly to avoid busy waiting
-            wait(1);
+            wait(IDLE_WAIT_MS);
         }
     }
 }
 
+bool SampleStreamingManager::serviceOneSlot()
+{
+    if (!pool || pool->numChannels <= 0)
+        return false;
+
+    // Serve the ring closest to running dry: least buffered audio ahead of its reader,
+    // measured in host time so voices at different playback rates compare fairly.
+    int best = -1;
+    double bestRunway = std::numeric_limits<double>::max();
+    uint64_t bestHead = 0;
+    juce::int64 bestStart = 0, bestCount = 0;
+
+    for (int i = 0; i < numSlots; ++i)
+    {
+        auto& s = slots[static_cast<size_t>(i)];
+        if (!s.streaming.load(std::memory_order_acquire))
+            continue;
+
+        const uint64_t head  = s.writeHead.load(std::memory_order_acquire);
+        if (s.failedGeneration.load(std::memory_order_acquire) == generationOf(head))
+            continue;
+
+        const juce::int64 written = frameOf(head);
+        const juce::int64 floor   = s.readFloor.load(std::memory_order_acquire);
+        const juce::int64 end     = s.endFrame.load(std::memory_order_acquire);
+
+        // Late data is never fetched: if the reader is already past the write head, the
+        // missed frames were played as silence and the read resumes at the reader.
+        const juce::int64 start = juce::jmax(written, floor);
+        const juce::int64 limit = juce::jmin(end, floor + RING_FRAMES);
+        const juce::int64 room  = limit - start;
+        if (room <= 0 || (room < MIN_READ_FRAMES && limit < end))
+            continue;
+
+        const double runway = static_cast<double>(written - floor)
+                            / juce::jmax(1.0e-3, static_cast<double>(s.framesPerHostFrame.load(std::memory_order_relaxed)));
+        if (runway < bestRunway)
+        {
+            best = i;
+            bestRunway = runway;
+            bestHead = head;
+            bestStart = start;
+            bestCount = juce::jmin(room, static_cast<juce::int64>(MAX_READ_FRAMES));
+        }
+    }
+
+    if (best < 0)
+        return false;
+
+    auto& s = slots[static_cast<size_t>(best)];
+    const uint32_t generation = generationOf(bestHead);
+    const auto* layer = s.layer.load(std::memory_order_acquire);
+    const int numChannels = juce::jmin(s.numChannels.load(std::memory_order_relaxed), pool->numChannels);
+
+    auto* reader = (layer != nullptr && numChannels > 0) ? getCachedReader(layer->sampleFile) : nullptr;
+    if (reader == nullptr)
+    {
+        s.failedGeneration.store(generation, std::memory_order_release);  // stop retrying
+        return true;
+    }
+
+    // One read per contiguous ring span (two when the range wraps).
+    const int count = static_cast<int>(bestCount);
+    const int first = ringIndex(bestStart);
+    const int firstCount = juce::jmin(count, RING_FRAMES - first);
+
+    float* dest[MAX_CHANNELS];
+    for (int ch = 0; ch < numChannels; ++ch)
+        dest[ch] = ringChannel(best, ch) + first;
+    bool ok = reader->read(dest, numChannels, bestStart, firstCount);
+
+    if (ok && firstCount < count)
+    {
+        for (int ch = 0; ch < numChannels; ++ch)
+            dest[ch] = ringChannel(best, ch);
+        ok = reader->read(dest, numChannels, bestStart + firstCount, count - firstCount);
+    }
+
+    if (!ok)
+    {
+        s.failedGeneration.store(generation, std::memory_order_release);
+        return true;
+    }
+
+    // Publish. Fails (and the frames are discarded) if the stream was closed or reopened
+    // while we read; a reopened stream's frames are rewritten before they are published.
+    auto expected = bestHead;
+    s.writeHead.compare_exchange_strong(expected, pack(generation, bestStart + count),
+                                        std::memory_order_acq_rel, std::memory_order_relaxed);
+    return true;
+}
+
 juce::AudioFormatReader* SampleStreamingManager::getCachedReader(const juce::File& file)
 {
-    // Streaming-thread-only; no locking. MRU kept at the front.
-    const auto path = file.getFullPathName();
+    const auto& path = file.getFullPathName();
 
     for (auto it = readerCache.begin(); it != readerCache.end(); ++it)
     {
@@ -159,80 +346,6 @@ juce::AudioFormatReader* SampleStreamingManager::getCachedReader(const juce::Fil
         readerCache.pop_back();
 
     return readerCache.front().reader.get();
-}
-
-void SampleStreamingManager::processStreamRequest(const StreamRequest& request)
-{
-    if (!request.sampleFile.existsAsFile())
-        return;
-
-    // Reader is owned by the LRU cache (opened once, reused across triggers). Fetched
-    // exactly once here — no eviction can occur mid-request (run() is single-threaded and
-    // sequential), so this pointer stays valid for the whole streaming loop below.
-    auto* reader = getCachedReader(request.sampleFile);
-
-    if (!reader)
-        return;
-
-    const auto totalSamples = reader->lengthInSamples;
-    const auto numChannels = reader->numChannels;
-    const auto preloadSamples = getPreloadSamples(reader->sampleRate);
-
-    // Start position is where we left off after preload
-    auto currentPosition = static_cast<juce::int64>(request.startPosition);
-
-    // If start position is already at or past end, nothing to stream
-    if (currentPosition >= totalSamples)
-        return;
-
-    // Stream in chunks until we reach the end or get cancelled
-    while (currentPosition < totalSamples && !request.cancelled.load())
-    {
-        const auto remainingSamples = totalSamples - currentPosition;
-        const auto chunkSize = juce::jmin(static_cast<juce::int64>(STREAM_BUFFER_SIZE), remainingSamples);
-
-        // Allocate buffer for this chunk
-        auto buffer = std::make_shared<juce::AudioBuffer<float>>(
-            static_cast<int>(numChannels),
-            static_cast<int>(chunkSize));
-
-        // Read chunk from disk
-        if (!reader->read(buffer.get(), 0, static_cast<int>(chunkSize),
-                         currentPosition, true, true))
-        {
-            break;  // Read failed
-        }
-
-        // Package the data
-        auto data = std::make_unique<StreamedData>();
-        data->voiceId = request.voiceId;
-        data->streamId = request.streamId;  // Copy stream ID for verification
-        data->layer = nullptr;  // was raw SampleLayer* — not used by consumer; avoid dangling ptr
-        data->buffer = buffer;
-        data->startPosition = static_cast<double>(currentPosition);
-        data->isComplete = (currentPosition + chunkSize >= totalSamples);
-
-        // Try to add to output queue
-        int outStart1, outSize1, outStart2, outSize2;
-        dataFifo.prepareToWrite(1, outStart1, outSize1, outStart2, outSize2);
-
-        if (outSize1 > 0)
-        {
-            dataQueue[outStart1] = std::move(data);
-            dataFifo.finishedWrite(1);
-        }
-        else
-        {
-            // Output queue full - drop this chunk (voice will glitch but won't crash)
-            break;
-        }
-
-        currentPosition += chunkSize;
-
-        // Check for cancellation again
-        if (request.cancelled.load())
-            break;
-    }
 }
 
 } // namespace flam

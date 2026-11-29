@@ -23,7 +23,14 @@ public:
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
+    /** Renders the block in segments split at MIDI events, so every event takes effect
+     *  at its exact sample offset and output doesn't depend on the host block size. */
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override;
+
+    /** Non-realtime rendering (offline bounce): processBlock waits for streamed sample
+     *  data instead of playing silence, so the output is complete and deterministic.
+     *  Cheap to call every block. */
+    void setNonRealtime(bool isNonRealtime) noexcept override;
 
     void loadKit(const juce::File& kitFile);
     void clearKit();
@@ -34,16 +41,24 @@ public:
     void setLatencyCompensation(int samples);
     int getLatencyCompensation() const { return latencyCompensation.load(); }
 
-    // Direct note triggering (for UI pads, etc.)
+    // Direct note triggering (for UI pads, etc.). Thread-safe against processBlock.
+    // sampleOffset delays the hit by that many frames into the next rendered block.
     void triggerNote(int midiNote, float velocity, int sampleOffset = 0);
+    // Explicit ADSR release. MIDI note-off doesn't call this: drum hits are one-shot and
+    // stop only for a choke, a same-note retrigger or a voice steal.
     void releaseNote(int midiNote, int sampleOffset = 0);
 
     /** Seed both RNGs (humanization + round-robin) for deterministic/test mode.
      *  Not real-time safe — call only from the non-audio thread before playback starts. */
     void seedRNG(uint64_t seed) noexcept;
 
-    /** Switch to offline mode: loads full samples instead of the 100ms preload. Call before loadKit(). */
+    /** Offline mode: loads whole samples (up to 30 s) instead of the 100 ms preload, and
+     *  renders non-realtime. Call before loadKit(). */
     void setOfflineMode(bool offline);
+
+    /** Times a voice needed streamed frames that had not arrived (played as silence).
+     *  Stays 0 in non-realtime and offline rendering. */
+    uint64_t getStreamUnderrunCount() const noexcept;
 
     /** Returns true once the background preload thread has finished. */
     bool isKitLoaded() const;
@@ -85,8 +100,9 @@ private:
     juce::AudioBuffer<float> internalBuffer;
 
     juce::Random randomGenerator;
+    juce::SpinLock randomLock;   // humanization runs on the audio and message threads
 
-    void handleMidiEvent(const juce::MidiMessage& message, int samplePosition);
+    void handleMidiEvent(const juce::MidiMessage& message);
     float applyHumanization(float velocity);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FlamEngine)

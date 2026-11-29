@@ -13,17 +13,18 @@ namespace flam {
 
 VoiceManager::VoiceManager()
 {
+    // One stream slot per SampleVoice, bound for life: a stolen voice keeps its ring
+    // when it moves to a fade-overflow slot.
+    streamingManager = std::make_unique<SampleStreamingManager>(TOTAL_VOICE_SLOTS);
+
     // TOTAL_VOICE_SLOTS = MAX_VOICES + FADE_OVERFLOW_SLOTS.
     // Slots [0, maxActiveVoices) serve new notes; slots [maxActiveVoices, TOTAL)
     // hold voices that are fading after a steal so the main slot is freed immediately.
     voices.resize(TOTAL_VOICE_SLOTS);
+    for (int i = 0; i < TOTAL_VOICE_SLOTS; ++i)
+        voices[static_cast<size_t>(i)].sampleVoice = std::make_unique<SampleVoice>(streamingManager.get(), i);
 
-    for (auto& voice : voices)
-    {
-        voice.sampleVoice = std::make_unique<SampleVoice>();
-    }
-
-    streamingManager = std::make_unique<SampleStreamingManager>();
+    gainScratch.malloc(SampleVoice::RENDER_CHUNK);
 
     std::fill(chokeGroupLastVoice.begin(), chokeGroupLastVoice.end(), -1);
 }
@@ -37,18 +38,23 @@ VoiceManager::~VoiceManager()
     stopBackgroundLoad();
 }
 
-void VoiceManager::prepareToPlay(double sampleRate, int samplesPerBlock)
+void VoiceManager::prepareToPlay(double newSampleRate, int samplesPerBlock)
 {
-    this->sampleRate = sampleRate;
-    this->blockSize = samplesPerBlock;
+    sampleRate = newSampleRate;
+    blockSize = samplesPerBlock;
 
-    for (auto& voice : voices)
     {
-        voice.sampleVoice->prepareToPlay(sampleRate, samplesPerBlock);
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        for (auto& voice : voices)
+        {
+            voice.sampleVoice->prepareToPlay(newSampleRate, samplesPerBlock);
+            voice.isActive = false;
+            voice.midiNote = -1;
+            voice.chokeGroup = -1;
+        }
     }
 
-    if (streamingManager)
-        streamingManager->prepareToPlay(sampleRate, samplesPerBlock);
+    streamingManager->prepareToPlay(newSampleRate, samplesPerBlock);
 }
 
 void VoiceManager::releaseResources()
@@ -60,17 +66,12 @@ void VoiceManager::releaseResources()
     // until an app restart (which reloaded the last kit). Kit teardown belongs in
     // clearKit()/loadKit()/the destructor, not in the device lifecycle. preloadBuffers live
     // on the kit and are sample-rate-independent, so they remain valid across a reconfigure.
-
-    for (auto& voice : voices)
     {
-        voice.sampleVoice->reset();
-        voice.isActive = false;
-        voice.midiNote = -1;
-        voice.chokeGroup = -1;
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        silenceAllVoices();
     }
 
-    if (streamingManager)
-        streamingManager->releaseResources();
+    streamingManager->releaseResources();
 }
 
 void VoiceManager::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
@@ -78,48 +79,33 @@ void VoiceManager::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
 {
     const juce::SpinLock::ScopedLockType lock(voiceLock);
 
-    // Poll for streamed data and distribute to voices
-    if (streamingManager)
-    {
-        while (auto streamedData = streamingManager->getNextStreamedData())
-        {
-            // Find the voice with matching voiceId AND streamId
-            for (auto& voice : voices)
-            {
-                if (voice.sampleVoice &&
-                    voice.sampleVoice->getVoiceId() == streamedData->voiceId &&
-                    voice.sampleVoice->getCurrentStreamId() == streamedData->streamId)
-                {
-                    // Only append if voice is still playing the same stream instance
-                    voice.sampleVoice->appendStreamedChunk(
-                        streamedData->buffer, streamedData->isComplete);
-                    break;
-                }
-            }
-            // If no matching voice found, chunk is dropped (voice was stolen/reset)
-        }
-    }
+    const SampleVoice::RenderContext context{ gainScratch.get(), isNonRealtime() };
 
     for (auto& voice : voices)
     {
-        if (voice.isActive && voice.sampleVoice)
-        {
-            voice.sampleVoice->renderNextBlock(outputBuffer, startSample, numSamples);
+        if (!voice.isActive)
+            continue;
 
-            // Check if voice has finished playing
-            if (!voice.sampleVoice->isActive())
-            {
-                // Cancel any pending streaming for this voice
-                if (streamingManager)
-                    streamingManager->cancelStream(voice.sampleVoice->getVoiceId());
+        voice.sampleVoice->renderNextBlock(outputBuffer, startSample, numSamples, context);
 
-                voice.sampleVoice->reset();  // Clear streamed chunks to free memory
-                voice.isActive = false;
-                voice.midiNote = -1;
-                voice.chokeGroup = -1;
-            }
-        }
+        if (!voice.sampleVoice->isActive())
+            silenceVoice(voice);   // closes its stream; frees nothing
     }
+}
+
+void VoiceManager::silenceVoice(Voice& voice)
+{
+    voice.sampleVoice->reset();
+    voice.isActive = false;
+    voice.midiNote = -1;
+    voice.chokeGroup = -1;
+}
+
+void VoiceManager::silenceAllVoices(bool onlyStreaming)
+{
+    for (auto& voice : voices)
+        if (!onlyStreaming || voice.sampleVoice->isStreaming())
+            silenceVoice(voice);
 }
 
 void VoiceManager::triggerNote(int midiNote, float velocity, int sampleOffset)
@@ -146,87 +132,55 @@ void VoiceManager::triggerNote(int midiNote, float velocity, int sampleOffset)
     // For now, use the first articulation (later could support articulation switching)
     const auto& articulation = targetPiece->articulations[0];
 
-    if (articulation.layers.empty())
-        return;
-
     // Find best velocity layer (uses smart round-robin internally)
-    const SampleLayer* bestLayer = findBestLayer(targetPiece, velocity, midiNote);
+    const SampleLayer* bestLayer = findBestLayer(articulation, velocity, midiNote);
 
-    if (!bestLayer)
+    // A layer whose preload hasn't been published yet (kit still loading) can't play.
+    if (!bestLayer || !bestLayer->preloadBuffer)
         return;
 
     // Track this sample to avoid immediate repetition in future round-robin selections
     if (midiNote >= 0 && midiNote < 128)
-        recentSamples[midiNote].addSample(bestLayer);
+        recentSamples[static_cast<size_t>(midiNote)].addSample(bestLayer);
 
     // Find free voice
     const int voiceIndex = findFreeVoice();
     if (voiceIndex < 0)
         return;
 
-    auto& voice = voices[voiceIndex];
+    auto& voice = voices[static_cast<size_t>(voiceIndex)];
 
     // Voice stealing: if the selected slot is still active, fade it out instead
     // of hard-cutting to avoid a click from a step discontinuity.
-    if (voice.isActive && voice.sampleVoice)
+    if (voice.isActive)
     {
-        if (voice.sampleVoice->isFadingOut())
+        const int fadeSlot = voice.sampleVoice->isFadingOut() ? -1 : findFadeSlot();
+        if (fadeSlot >= 0)
         {
-            // Already fading — it's near-silent, safe to hard-stop.
-            if (streamingManager)
-                streamingManager->cancelStream(voice.sampleVoice->getVoiceId());
-            voice.sampleVoice->reset();
+            // Swap it to a fade-overflow slot so it can ramp to silence while the new
+            // note starts immediately here. Its ring and stream move with it.
+            auto& fadeVoice = voices[static_cast<size_t>(fadeSlot)];
+            std::swap(voice.sampleVoice, fadeVoice.sampleVoice);
+
+            const int fadeSamples = static_cast<int>(sampleRate * 0.010); // 10 ms
+            fadeVoice.sampleVoice->beginFadeOut(fadeSamples);
+            fadeVoice.isActive   = true;
+            fadeVoice.midiNote   = -1;   // prevent choke-group interactions
+            fadeVoice.chokeGroup = -1;
         }
-        else
-        {
-            // Active non-fading voice: swap it to a fade-overflow slot so it
-            // can ramp to silence while the new note starts immediately here.
-            const int fadeSlot = findFadeSlot();
-            if (fadeSlot >= 0)
-            {
-                std::swap(voice.sampleVoice, voices[fadeSlot].sampleVoice);
 
-                // Cancel streaming for the fading voice; it uses only buffered data.
-                if (streamingManager)
-                    streamingManager->cancelStream(voices[fadeSlot].sampleVoice->getVoiceId());
-
-                const int fadeSamples = static_cast<int>(sampleRate * 0.010); // 10 ms
-                voices[fadeSlot].sampleVoice->beginFadeOut(fadeSamples);
-                voices[fadeSlot].isActive   = true;
-                voices[fadeSlot].midiNote   = -1;   // prevent choke-group interactions
-                voices[fadeSlot].chokeGroup = -1;
-
-                // The swapped-in SampleVoice (from the inactive fade slot) needs reset.
-                voice.sampleVoice->reset();
-            }
-            else
-            {
-                // All fade-overflow slots occupied — fall back to immediate stop.
-                if (streamingManager)
-                    streamingManager->cancelStream(voice.sampleVoice->getVoiceId());
-                voice.sampleVoice->reset();
-            }
-        }
-        voice.isActive   = false;
-        voice.midiNote   = -1;
-        voice.chokeGroup = -1;
+        // Already fading (near-silent) or no fade slot free: stop it here. Otherwise this
+        // resets the idle voice that was swapped in from the fade slot.
+        silenceVoice(voice);
     }
 
-    // First, stop any currently playing instances of the same MIDI note
-    // This prevents "machine gun" buildup when retriggering the same drum
+    // Stop any currently playing instances of the same MIDI note: a short release gives a
+    // smooth crossfade and stops "machine gun" buildup when retriggering the same drum.
     for (int i = 0; i < static_cast<int>(voices.size()); ++i)
     {
-        if (i != voiceIndex && voices[i].isActive && voices[i].midiNote == midiNote)
-        {
-            // Cancel streaming to prevent more data from loading
-            if (streamingManager && voices[i].sampleVoice)
-                streamingManager->cancelStream(voices[i].sampleVoice->getVoiceId());
-
-            // Force quick 5ms release - creates smooth crossfade without pops,
-            // but cleans up fast enough to prevent memory leak
-            if (voices[i].sampleVoice)
-                voices[i].sampleVoice->forceQuickRelease();
-        }
+        auto& other = voices[static_cast<size_t>(i)];
+        if (i != voiceIndex && other.isActive && other.midiNote == midiNote)
+            other.sampleVoice->forceQuickRelease();
     }
 
     // Handle choke groups (e.g., hi-hat open/closed)
@@ -245,44 +199,27 @@ void VoiceManager::triggerNote(int midiNote, float velocity, int sampleOffset)
         articulation.releaseTime
     );
 
-    // Load preload buffer into voice (streamed remainder will be handled by SampleVoice)
-    if (bestLayer->preloadBuffer)
-    {
-        // Get a stream ID for this voice instance
-        // We'll pass it now even though streaming happens later
-        const int preloadSamples = bestLayer->preloadBuffer->getNumSamples();
-        const int streamId = streamingManager ?
-            streamingManager->requestStream(bestLayer, voiceIndex, preloadSamples) : -1;
+    // Starts streaming the remainder into this voice's ring if the sample needs it.
+    voice.sampleVoice->startNote(*bestLayer, velocity, sampleOffset);
 
-        voice.sampleVoice->loadSampleData(bestLayer, voiceIndex, streamId);
-
-        // Mark as requested since we already called requestStream
-        if (streamingManager && streamId >= 0)
-            voice.sampleVoice->markStreamingRequested();
-    }
-    else
+    if (!voice.sampleVoice->isActive())
     {
-        return;  // Preload not ready yet
+        voice.chokeGroup = -1;
+        return;
     }
 
-    // Start the voice
-    startVoice(voiceIndex, midiNote, velocity, sampleOffset);
-
-    // Trigger the sample voice with the selected layer
-    voice.sampleVoice->startNote(bestLayer, velocity, sampleOffset);
+    voice.midiNote = midiNote;
+    voice.isActive = true;
 }
 
 void VoiceManager::releaseNote(int midiNote, int sampleOffset)
 {
+    juce::ignoreUnused(sampleOffset);
     const juce::SpinLock::ScopedLockType lock(voiceLock);
 
     for (auto& voice : voices)
-    {
-        if (voice.isActive && voice.midiNote == midiNote && voice.sampleVoice)
-        {
-            voice.sampleVoice->stopNote(sampleOffset);
-        }
-    }
+        if (voice.isActive && voice.midiNote == midiNote)
+            voice.sampleVoice->stopNote();
 }
 
 void VoiceManager::loadKit(std::unique_ptr<DrumKit> kit)
@@ -299,113 +236,154 @@ void VoiceManager::loadKit(std::unique_ptr<DrumKit> kit)
     // into — otherwise the old worker would write into freed SampleLayers (use-after-free).
     stopBackgroundLoad();
 
-    // Store kit immediately so it can be used (samples will load in background)
+    std::unique_ptr<DrumKit> oldKit;
     {
         const juce::SpinLock::ScopedLockType lock(voiceLock);
+        silenceAllVoices();               // no voice may point into the old kit
+        oldKit = std::move(currentKit);
         currentKit = std::move(kit);
+        for (auto& history : recentSamples)
+            history.clear();
 
         // Apply kit settings
         setPolyphony(currentKit->settings.maxPolyphony);
         setRoundRobinEnabled(currentKit->settings.useRoundRobin);
     }
+    retireKit(std::move(oldKit));         // freed outside the spin lock
 
     // Set BEFORE launching so isKitLoaded()/waitForKitLoaded() never observe a false
     // "loaded" in the gap between launch and the worker's first store.
     isKitLoading.store(true);
 
-    // In offline mode, load the full sample; in real-time mode load only the first 100ms (PRELOAD_MS)
-    const bool offline = offlineMode.load();
-
     // Owned + joinable (see stopBackgroundLoad) — replaces the old detached juce::Thread::launch.
-    loaderThread = std::thread([this, offline]() {
-        juce::AudioFormatManager formatManager;
-        formatManager.registerBasicFormats();
+    const bool offline = offlineMode.load();
+    loaderThread = std::thread([this, offline] { loadSamples(offline); });
+}
 
-        // Build a list of all sample layers that need loading WITHOUT holding the lock
-        std::vector<SampleLayer*> layersToLoad;
+void VoiceManager::loadSamples(bool offline)
+{
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
 
+    // Collect the layers to load under the lock, then do the slow I/O without it.
+    std::vector<SampleLayer*> layersToLoad;
+    {
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        if (!currentKit)
         {
-            const juce::SpinLock::ScopedLockType lock(voiceLock);
-            if (!currentKit)
-            {
-                isKitLoading.store(false);
-                return;
-            }
-
-            // Collect all layer pointers
-            for (auto& piece : currentKit->pieces)
-            {
-                for (auto& articulation : piece.articulations)
-                {
-                    for (auto& layer : articulation.layers)
-                    {
-                        layersToLoad.push_back(&layer);
-                    }
-                }
-            }
-        }
-        // Lock is now released - we can do slow I/O operations
-
-        // Load preload buffer for each sample WITHOUT holding the lock
-        for (auto* layer : layersToLoad)
-        {
-            // Bail promptly if a newer loadKit()/clearKit()/destructor asked us to stop —
-            // keeps their join() fast (worst case: one in-flight preload read).
-            if (abortLoad.load())
-            {
-                isKitLoading.store(false);
-                return;
-            }
-
-            if (!layer->sampleFile.existsAsFile())
-                continue;
-
-            std::unique_ptr<juce::AudioFormatReader> reader(
-                formatManager.createReaderFor(layer->sampleFile));
-
-            if (!reader)
-                continue;
-
-            const auto totalLength = reader->lengthInSamples;
-            const int numChannels = static_cast<int>(reader->numChannels);
-            const double srcSampleRate = reader->sampleRate;
-
-            // Offline: load full sample (capped at 30 s) to avoid streaming mid-render.
-            // Real-time: load SampleStreamingManager::PRELOAD_MS (100 ms); the streamer
-            // delivers the rest. The preload MUST outlast one audio buffer plus the
-            // worst-case first-chunk fetch (cold file open + disk read) — the first
-            // streamed chunk can never arrive in the same block it was requested in
-            // (renderNextBlock polls before the streaming thread runs). A too-small
-            // window (the old 5 ms) underran on every hit at common buffer sizes,
-            // producing attack-transient pops. Sourced from the shared constant so it
-            // stays in lockstep with the streamer's resume offset.
-            const int preloadSamples = offline
-                ? static_cast<int>(juce::jmin(totalLength,
-                      static_cast<juce::int64>(srcSampleRate * 30.0)))
-                : SampleStreamingManager::getPreloadSamples(srcSampleRate);
-            const int actualPreloadSize = juce::jmin(preloadSamples, static_cast<int>(totalLength));
-
-            // Allocate and read the preload portion
-            auto preloadBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, actualPreloadSize);
-
-            if (!reader->read(preloadBuffer.get(), 0, actualPreloadSize, 0, true, true))
-                continue;
-
-            // Publish under voiceLock. Every reader of these fields (triggerNote,
-            // renderNextBlock via loadSampleData, getRequiredChannelCount) holds voiceLock,
-            // so this removes the torn shared_ptr read and guarantees a layer is never seen
-            // half-published. Keep the critical section to these three stores ONLY — the
-            // audio thread spins on this SpinLock, so no I/O or allocation inside it.
-            {
-                const juce::SpinLock::ScopedLockType pub(voiceLock);
-                layer->preloadBuffer = preloadBuffer;
-                layer->sourceSampleRate = srcSampleRate;
-                layer->totalSampleLength = totalLength;
-            }
+            isKitLoading.store(false);
+            return;
         }
 
-        isKitLoading.store(false);
-    });
+        for (auto& piece : currentKit->pieces)
+            for (auto& articulation : piece.articulations)
+                for (auto& layer : articulation.layers)
+                    layersToLoad.push_back(&layer);
+    }
+
+    struct StagedLayer
+    {
+        SampleLayer* layer;
+        std::shared_ptr<juce::AudioBuffer<float>> preload;
+        double sampleRate;
+        juce::int64 length;
+    };
+    std::vector<StagedLayer> staged;
+    staged.reserve(layersToLoad.size());
+    int ringChannels = 0;   // widest sample that outlasts its preload
+
+    for (auto* layer : layersToLoad)
+    {
+        // Bail promptly if a newer loadKit()/clearKit()/destructor asked us to stop —
+        // keeps their join() fast (worst case: one in-flight preload read).
+        if (abortLoad.load())
+        {
+            isKitLoading.store(false);
+            return;
+        }
+
+        if (!layer->sampleFile.existsAsFile())
+            continue;
+
+        std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(layer->sampleFile));
+        if (!reader)
+            continue;
+
+        const auto totalLength = reader->lengthInSamples;
+        const int numChannels = static_cast<int>(reader->numChannels);
+        const double srcSampleRate = reader->sampleRate;
+
+        // Real-time: the first PRELOAD_MS (100 ms) — it covers the attack while the disk
+        // thread fills the voice's ring. Offline: the whole sample, capped at 30 s; the
+        // ring streams anything longer.
+        const int preloadSamples = offline
+            ? static_cast<int>(juce::jmin(totalLength, static_cast<juce::int64>(srcSampleRate * 30.0)))
+            : SampleStreamingManager::getPreloadSamples(srcSampleRate);
+        const int actualPreloadSize = static_cast<int>(juce::jmin(static_cast<juce::int64>(preloadSamples), totalLength));
+
+        auto preloadBuffer = std::make_shared<juce::AudioBuffer<float>>(numChannels, actualPreloadSize);
+        if (!reader->read(preloadBuffer.get(), 0, actualPreloadSize, 0, true, true))
+            continue;
+
+        if (totalLength > actualPreloadSize)
+            ringChannels = juce::jmax(ringChannels, numChannels);
+
+        staged.push_back({ layer, std::move(preloadBuffer), srcSampleRate, totalLength });
+    }
+
+    // Size the stream pool before any layer of this kit can play.
+    configureStreamPool(ringChannels);
+
+    for (auto& s : staged)
+    {
+        if (abortLoad.load())
+            break;
+
+        // Publish under voiceLock: every reader of these fields (triggerNote, the voices,
+        // getRequiredChannelCount) holds it. Pointer moves only — anything replaced is
+        // freed after the lock.
+        std::shared_ptr<juce::AudioBuffer<float>> replaced;
+        {
+            const juce::SpinLock::ScopedLockType pub(voiceLock);
+            if (s.layer->preloadBuffer)   // replacing a playable preload: stop voices reading it
+                for (auto& voice : voices)
+                    if (voice.isActive && voice.sampleVoice->getCurrentLayer() == s.layer)
+                        silenceVoice(voice);
+            replaced = std::exchange(s.layer->preloadBuffer, std::move(s.preload));
+            s.layer->sourceSampleRate = s.sampleRate;
+            s.layer->totalSampleLength = s.length;
+        }
+    }
+
+    isKitLoading.store(false);
+}
+
+void VoiceManager::configureStreamPool(int numChannels)
+{
+    const int wanted = juce::jlimit(0, SampleStreamingManager::MAX_CHANNELS, numChannels);
+    if (wanted == streamingManager->getPoolChannels())
+        return;
+
+    auto pool = streamingManager->allocatePool(wanted);   // allocation, no locks held
+    {
+        auto service = streamingManager->lockService();   // disk thread idle
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        silenceAllVoices(/*onlyStreaming*/ true);         // nothing may read the old rings
+        streamingManager->swapPool(pool);
+    }
+    pool.reset();   // the old pool, freed outside the locks
+    streamingManager->startDiskThread();
+}
+
+void VoiceManager::retireKit(std::unique_ptr<DrumKit> kit)
+{
+    // Every stream was closed under voiceLock. Taking the service lock waits out a disk
+    // read that started before that, so nothing references the kit's layers afterwards.
+    {
+        auto service = streamingManager->lockService();
+        streamingManager->clearReaderCache();   // files may have changed on disk
+    }
+    kit.reset();
 }
 
 void VoiceManager::stopBackgroundLoad()
@@ -426,13 +404,36 @@ void VoiceManager::clearKit()
     const std::lock_guard<std::mutex> loadGuard(loadMutex);
     stopBackgroundLoad();
 
-    const juce::SpinLock::ScopedLockType lock(voiceLock);
-    currentKit.reset();
+    std::unique_ptr<DrumKit> oldKit;
+    {
+        const juce::SpinLock::ScopedLockType lock(voiceLock);
+        silenceAllVoices();
+        oldKit = std::move(currentKit);
+        for (auto& history : recentSamples)
+            history.clear();
+    }
+    retireKit(std::move(oldKit));
+    configureStreamPool(0);
 }
 
 void VoiceManager::setPolyphony(int maxVoices)
 {
     maxActiveVoices.store(juce::jlimit(1, MAX_VOICES, maxVoices));
+}
+
+uint64_t VoiceManager::getStreamUnderrunCount() const noexcept
+{
+    return streamingManager->getUnderrunCount();
+}
+
+size_t VoiceManager::getStreamPoolBytes() const noexcept
+{
+    return streamingManager->getPoolBytes();
+}
+
+int VoiceManager::getStreamPoolChannels() const noexcept
+{
+    return streamingManager->getPoolChannels();
 }
 
 int VoiceManager::findFreeVoice() const
@@ -441,24 +442,20 @@ int VoiceManager::findFreeVoice() const
 
     // Pass 1: inactive voice — best choice, no audible artifact.
     for (int i = 0; i < maxVoices; ++i)
-        if (!voices[i].isActive)
+        if (!voices[static_cast<size_t>(i)].isActive)
             return i;
 
     // Pass 2: already-fading voice — it will be hard-stopped, but it's nearly
     // silent so the artifact is minimal compared to cutting a fully-active voice.
     int oldestFadingIndex = -1;
-    int oldestFadingAge   = -1;
+    juce::int64 oldestFadingAge = -1;
     for (int i = 0; i < maxVoices; ++i)
     {
-        if (voices[i].isActive && voices[i].sampleVoice &&
-            voices[i].sampleVoice->isFadingOut())
+        const auto& sv = *voices[static_cast<size_t>(i)].sampleVoice;
+        if (voices[static_cast<size_t>(i)].isActive && sv.isFadingOut() && sv.getAge() > oldestFadingAge)
         {
-            const int age = voices[i].sampleVoice->getAge();
-            if (age > oldestFadingAge)
-            {
-                oldestFadingAge   = age;
-                oldestFadingIndex = i;
-            }
+            oldestFadingAge   = sv.getAge();
+            oldestFadingIndex = i;
         }
     }
     if (oldestFadingIndex >= 0)
@@ -467,17 +464,14 @@ int VoiceManager::findFreeVoice() const
     // Pass 3: steal the oldest active (non-fading) voice. The caller will move
     // it to a fade-overflow slot so it can ramp to silence rather than hard-cut.
     int oldestVoiceIndex = -1;
-    int oldestAge        = -1;
+    juce::int64 oldestAge = -1;
     for (int i = 0; i < maxVoices; ++i)
     {
-        if (voices[i].sampleVoice && !voices[i].sampleVoice->isFadingOut())
+        const auto& sv = *voices[static_cast<size_t>(i)].sampleVoice;
+        if (!sv.isFadingOut() && sv.getAge() > oldestAge)
         {
-            const int age = voices[i].sampleVoice->getAge();
-            if (age > oldestAge)
-            {
-                oldestAge        = age;
-                oldestVoiceIndex = i;
-            }
+            oldestAge        = sv.getAge();
+            oldestVoiceIndex = i;
         }
     }
 
@@ -488,34 +482,9 @@ int VoiceManager::findFadeSlot() const
 {
     const int maxVoices = maxActiveVoices.load();
     for (int i = maxVoices; i < TOTAL_VOICE_SLOTS; ++i)
-        if (!voices[i].isActive)
+        if (!voices[static_cast<size_t>(i)].isActive)
             return i;
     return -1;
-}
-
-void VoiceManager::startVoice(int voiceIndex, int midiNote, float velocity, int sampleOffset)
-{
-    juce::ignoreUnused(velocity, sampleOffset);
-
-    if (voiceIndex < 0 || voiceIndex >= static_cast<int>(voices.size()))
-        return;
-
-    auto& voice = voices[voiceIndex];
-
-    voice.midiNote = midiNote;
-    voice.isActive = true;
-}
-
-void VoiceManager::stopVoice(int voiceIndex, int sampleOffset)
-{
-    if (voiceIndex < 0 || voiceIndex >= static_cast<int>(voices.size()))
-        return;
-
-    auto& voice = voices[voiceIndex];
-    if (voice.sampleVoice)
-    {
-        voice.sampleVoice->stopNote(sampleOffset);
-    }
 }
 
 void VoiceManager::handleChokeGroup(int chokeGroup, int excludeVoice)
@@ -523,106 +492,94 @@ void VoiceManager::handleChokeGroup(int chokeGroup, int excludeVoice)
     if (chokeGroup < 0 || chokeGroup >= MAX_CHOKE_GROUPS)
         return;
 
-    // Stop all voices in this choke group except the new one
+    // Quick-release every other voice in this choke group (hi-hat open/closed, etc.);
+    // its stream stops at the end of the release.
     for (int i = 0; i < static_cast<int>(voices.size()); ++i)
     {
-        if (i != excludeVoice && voices[i].isActive &&
-            voices[i].chokeGroup == chokeGroup)
-        {
-            // Cancel streaming to prevent more data from loading
-            if (streamingManager && voices[i].sampleVoice)
-                streamingManager->cancelStream(voices[i].sampleVoice->getVoiceId());
-
-            // Force quick release for choke groups (hi-hat open/closed, etc)
-            if (voices[i].sampleVoice)
-                voices[i].sampleVoice->forceQuickRelease();
-        }
+        auto& voice = voices[static_cast<size_t>(i)];
+        if (i != excludeVoice && voice.isActive && voice.chokeGroup == chokeGroup)
+            voice.sampleVoice->forceQuickRelease();
     }
 
-    chokeGroupLastVoice[chokeGroup] = excludeVoice;
+    chokeGroupLastVoice[static_cast<size_t>(chokeGroup)] = excludeVoice;
 }
 
-
-const SampleLayer* VoiceManager::findBestLayer(const DrumPiece* piece,
+const SampleLayer* VoiceManager::findBestLayer(const Articulation& articulation,
                                                float velocity, int midiNote)
 {
-    if (!piece || piece->articulations.empty())
+    // Allocation-free: counts candidates, then walks to the chosen one. Candidates keep
+    // the kit's layer order, so a seeded RNG picks the same layer as before.
+    const auto& layers = articulation.layers;
+    if (layers.empty())
         return nullptr;
 
-    // Use first articulation (could be extended for articulation switching)
-    const auto& articulation = piece->articulations[0];
+    // Layers whose range covers the velocity. When none does (a hole in the kit's ranges,
+    // or a humanized velocity landing between two), every layer whose range is nearest
+    // qualifies — never blindly layers[0], which is usually the softest sample — so
+    // round-robin still works.
+    auto distanceTo = [velocity](const SampleLayer& layer)
+    {
+        return velocity < layer.velocityMin ? layer.velocityMin - velocity
+                                            : velocity - layer.velocityMax;
+    };
 
-    if (articulation.layers.empty())
-        return nullptr;
-
-    // Find all layers that match the velocity range
-    std::vector<const SampleLayer*> matchingLayers;
-
-    for (const auto& layer : articulation.layers)
+    bool anyInRange = false;
+    float nearest = std::numeric_limits<float>::max();
+    for (const auto& layer : layers)
     {
         if (velocity >= layer.velocityMin && velocity <= layer.velocityMax)
+            anyInRange = true;
+        nearest = juce::jmin(nearest, distanceTo(layer));
+    }
+
+    constexpr float tolerance = 1.0e-6f;
+    auto isCandidate = [&](const SampleLayer& layer)
+    {
+        return anyInRange ? (velocity >= layer.velocityMin && velocity <= layer.velocityMax)
+                          : distanceTo(layer) <= nearest + tolerance;
+    };
+
+    int numCandidates = 0;
+    const SampleLayer* firstCandidate = nullptr;
+    for (const auto& layer : layers)
+    {
+        if (isCandidate(layer))
         {
-            matchingLayers.push_back(&layer);
+            if (firstCandidate == nullptr)
+                firstCandidate = &layer;
+            ++numCandidates;
         }
     }
 
-    if (matchingLayers.empty())
+    // One candidate, or round-robin off: the first candidate.
+    if (numCandidates <= 1 || !useRoundRobin.load() || midiNote < 0 || midiNote >= 128)
+        return firstCandidate;
+
+    // Smart round-robin: skip the last min(3, candidates - 1) samples played on this note,
+    // then pick randomly among the rest (per-instance RNG, seedable for tests).
+    const auto& history = recentSamples[static_cast<size_t>(midiNote)];
+    const int historySize = juce::jmin(3, numCandidates - 1);
+
+    int numAvailable = 0;
+    for (const auto& layer : layers)
+        if (isCandidate(layer) && !history.wasRecentlyPlayed(&layer, historySize))
+            ++numAvailable;
+
+    // All recently played (can't happen with this history size): use every candidate.
+    const bool skipRecent = numAvailable > 0;
+    if (!skipRecent)
+        numAvailable = numCandidates;
+
+    int pick = rng.nextInt(numAvailable);
+    for (const auto& layer : layers)
     {
-        // No layer covers this velocity: a hole in the kit's ranges, or a humanized
-        // velocity landing between two ranges. Fall back to the layer whose range is
-        // nearest — never blindly to layers[0], which is usually the softest sample.
-        // Every layer sharing that nearest range qualifies, so round-robin still works.
-        auto distanceTo = [velocity](const SampleLayer& layer)
-        {
-            return velocity < layer.velocityMin ? layer.velocityMin - velocity
-                                                : velocity - layer.velocityMax;
-        };
-
-        float nearest = std::numeric_limits<float>::max();
-        for (const auto& layer : articulation.layers)
-            nearest = juce::jmin(nearest, distanceTo(layer));
-
-        constexpr float tolerance = 1.0e-6f;
-        for (const auto& layer : articulation.layers)
-            if (distanceTo(layer) <= nearest + tolerance)
-                matchingLayers.push_back(&layer);
+        if (!isCandidate(layer) || (skipRecent && history.wasRecentlyPlayed(&layer, historySize)))
+            continue;
+        if (pick-- == 0)
+            return &layer;
     }
 
-    // If only one matching layer, use it directly (no round-robin needed)
-    if (matchingLayers.size() == 1)
-        return matchingLayers[0];
-
-    // Multiple matching layers - use smart round-robin to avoid repetition
-    if (useRoundRobin.load() && midiNote >= 0 && midiNote < 128)
-    {
-        const int totalSamples = static_cast<int>(matchingLayers.size());
-
-        // Calculate history size: min(3, samples - 1)
-        // This ensures we exclude last 3 samples, or (samples-1) if fewer samples exist
-        // Examples: 2 samples -> history 1, 5 samples -> history 3, 10 samples -> history 3
-        const int historySize = juce::jmin(3, totalSamples - 1);
-
-        // Filter out recently played samples
-        std::vector<const SampleLayer*> availableLayers;
-        for (const auto* layer : matchingLayers)
-        {
-            if (!recentSamples[midiNote].wasRecentlyPlayed(layer, historySize))
-                availableLayers.push_back(layer);
-        }
-
-        // If all samples were recently played (shouldn't happen with proper history size),
-        // fall back to all matching layers
-        if (availableLayers.empty())
-            availableLayers = matchingLayers;
-
-        // Pick randomly from available layers using the per-instance RNG (seedable for tests)
-        const int randomIndex = rng.nextInt(static_cast<int>(availableLayers.size()));
-
-        return availableLayers[randomIndex];
-    }
-
-    // Round-robin disabled - return first matching layer
-    return matchingLayers[0];
+    return firstCandidate;
 }
 
 int VoiceManager::getActiveVoiceCount() const
@@ -633,7 +590,7 @@ int VoiceManager::getActiveVoiceCount() const
     // Count only the main voice zone; fade-overflow voices are transparent to
     // the polyphony meter — they're transient artifacts of voice stealing.
     for (int i = 0; i < maxVoices; ++i)
-        if (voices[i].isActive)
+        if (voices[static_cast<size_t>(i)].isActive)
             ++count;
     return count;
 }
@@ -649,18 +606,10 @@ int VoiceManager::getRequiredChannelCount() const
 
     // Scan all samples in the kit to find the maximum channel count
     for (const auto& piece : currentKit->pieces)
-    {
         for (const auto& articulation : piece.articulations)
-        {
             for (const auto& layer : articulation.layers)
-            {
                 if (layer.preloadBuffer)
-                {
                     maxChannels = juce::jmax(maxChannels, layer.preloadBuffer->getNumChannels());
-                }
-            }
-        }
-    }
 
     return maxChannels;
 }
