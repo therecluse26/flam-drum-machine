@@ -1225,10 +1225,12 @@ TEST_CASE("Changing the host rate rebuilds the preloads: right pitch, nothing st
     rig.streamer().setTailQuality(TailQuality::automatic);
 
     // Cache the converted piece at 48 kHz (the rate change emptied the cache; two hits
-    // make a candidate), and play it from the cache.
+    // make a candidate), and play it from the cache. Wait for it to be listed: `fills`
+    // also counts what the earlier 48 kHz plays cached before the rate change emptied it.
+    REQUIRE(rig.cache().entries == 0);
     REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
     REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
-    REQUIRE(waitFor([&] { return rig.cache().fills >= 1; }));
+    REQUIRE(waitFor([&] { return rig.cache().entries >= 1; }));
     const auto hitsBefore = rig.cache().hits;
     REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
     REQUIRE(rig.cache().hits == hitsBefore + 1);
