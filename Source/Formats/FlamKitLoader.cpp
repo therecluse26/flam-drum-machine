@@ -4,8 +4,10 @@
 
 #include "FlamKitLoader.h"
 
+#include <cmath>
 #include <locale>
 #include <sstream>
+#include <stdexcept>
 
 #ifdef FLAM_YAML_SUPPORT
 #include <yaml-cpp/yaml.h>
@@ -124,6 +126,20 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
 #ifdef FLAM_YAML_SUPPORT
     auto kit = std::make_unique<DrumKit>();
 
+    // Every float key is read through readFloat(). yaml-cpp accepts ".nan" and ".inf",
+    // which would otherwise reach the engine as a NaN gain or an infinite envelope time.
+    struct NonFiniteValue : std::runtime_error { using std::runtime_error::runtime_error; };
+    const auto readFloat = [&kitFile](const YAML::Node& parent, const char* key)
+    {
+        const YAML::Node node = parent[key];
+        const auto value = node.as<float>();
+        if (!std::isfinite(value))
+            throw NonFiniteValue((kitFile.getFileName() + " line " + juce::String(node.Mark().line + 1)
+                                  + ": " + key + " is " + juce::String(node.Scalar())
+                                  + ", but it must be a finite number").toStdString());
+        return value;
+    };
+
     try
     {
         YAML::Node root = YAML::Load(content.toStdString());
@@ -197,13 +213,13 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
         {
             auto settings = root["settings"];
             if (settings["masterGain"])
-                kit->settings.masterGain = settings["masterGain"].as<float>();
+                kit->settings.masterGain = readFloat(settings, "masterGain");
             if (settings["maxPolyphony"])
                 kit->settings.maxPolyphony = settings["maxPolyphony"].as<int>();
             if (settings["useRoundRobin"])
                 kit->settings.useRoundRobin = settings["useRoundRobin"].as<bool>();
             if (settings["defaultHumanization"])
-                kit->settings.defaultHumanization = settings["defaultHumanization"].as<float>();
+                kit->settings.defaultHumanization = readFloat(settings, "defaultHumanization");
         }
 
         // Parse pieces
@@ -230,15 +246,15 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
                         if (artNode["chokeGroup"])
                             art.chokeGroup = artNode["chokeGroup"].as<int>();
                         if (artNode["attackTime"])
-                            art.attackTime = artNode["attackTime"].as<float>();
+                            art.attackTime = readFloat(artNode, "attackTime");
                         if (artNode["holdTime"])
-                            art.holdTime = artNode["holdTime"].as<float>();
+                            art.holdTime = readFloat(artNode, "holdTime");
                         if (artNode["decayTime"])
-                            art.decayTime = artNode["decayTime"].as<float>();
+                            art.decayTime = readFloat(artNode, "decayTime");
                         if (artNode["sustainLevel"])
-                            art.sustainLevel = artNode["sustainLevel"].as<float>();
+                            art.sustainLevel = readFloat(artNode, "sustainLevel");
                         if (artNode["releaseTime"])
-                            art.releaseTime = artNode["releaseTime"].as<float>();
+                            art.releaseTime = readFloat(artNode, "releaseTime");
 
                         // Parse layers
                         if (artNode["layers"] && artNode["layers"].IsSequence())
@@ -256,11 +272,11 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
                                     sampleFilePath = layerNode["sampleFile"].as<std::string>();
 
                                 if (layerNode["velocityMin"])
-                                    layer.velocityMin = layerNode["velocityMin"].as<float>();
+                                    layer.velocityMin = readFloat(layerNode, "velocityMin");
                                 if (layerNode["velocityMax"])
-                                    layer.velocityMax = layerNode["velocityMax"].as<float>();
+                                    layer.velocityMax = readFloat(layerNode, "velocityMax");
                                 if (layerNode["gain"])
-                                    layer.gain = layerNode["gain"].as<float>();
+                                    layer.gain = readFloat(layerNode, "gain");
                                 if (layerNode["roundRobinGroup"])
                                     layer.roundRobinGroup = layerNode["roundRobinGroup"].as<int>();
 
@@ -283,6 +299,11 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
     catch (const YAML::Exception& e)
     {
         lastError = "YAML parsing error: " + juce::String(e.what());
+        return nullptr;
+    }
+    catch (const NonFiniteValue& e)
+    {
+        lastError = juce::String(e.what());
         return nullptr;
     }
 
@@ -327,6 +348,50 @@ namespace {
                 break;
         }
         return juce::String(text);
+    }
+
+    // Names the first float field that is NaN or infinite, such as
+    // `pieces[0].articulations[0].layers[2].gain (piece "Kick")`; empty when all are finite.
+    juce::String findNonFiniteField(const DrumKit& kit)
+    {
+        const auto bad = [](float value) { return !std::isfinite(value); };
+
+        if (bad(kit.settings.masterGain))          return "settings.masterGain";
+        if (bad(kit.settings.defaultHumanization)) return "settings.defaultHumanization";
+
+        for (size_t p = 0; p < kit.pieces.size(); ++p)
+        {
+            const auto& piece = kit.pieces[p];
+            for (size_t a = 0; a < piece.articulations.size(); ++a)
+            {
+                const auto& art = piece.articulations[a];
+                const auto at = [&](const juce::String& field)
+                {
+                    return "pieces[" + juce::String(p) + "].articulations[" + juce::String(a) + "]."
+                         + field + " (piece " + piece.name.quoted() + ")";
+                };
+
+                if (bad(art.attackTime))   return at("attackTime");
+                if (bad(art.holdTime))     return at("holdTime");
+                if (bad(art.decayTime))    return at("decayTime");
+                if (bad(art.sustainLevel)) return at("sustainLevel");
+                if (bad(art.releaseTime))  return at("releaseTime");
+
+                for (size_t l = 0; l < art.layers.size(); ++l)
+                {
+                    const auto& layer = art.layers[l];
+                    const auto layerField = [&](const char* field)
+                    {
+                        return at("layers[" + juce::String(l) + "]." + field);
+                    };
+
+                    if (bad(layer.velocityMin)) return layerField("velocityMin");
+                    if (bad(layer.velocityMax)) return layerField("velocityMax");
+                    if (bad(layer.gain))        return layerField("gain");
+                }
+            }
+        }
+        return {};
     }
 }
 
@@ -457,7 +522,14 @@ bool FlamKitLoader::validateKit(const DrumKit& kit)
             }
         }
     }
-    
+
+    // saveKit would write NaN or infinity as "nan"/"inf", which no loader reads back.
+    if (const auto field = findNonFiniteField(kit); field.isNotEmpty())
+    {
+        lastError = field + " is not a finite number (it is NaN or infinite)";
+        return false;
+    }
+
     return true;
 }
 

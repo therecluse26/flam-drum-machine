@@ -143,6 +143,7 @@ Each layer is one audio file. Velocity layers and round robins are both written 
 - Types are strict. A value that cannot convert to its key's type fails the whole load with `YAML parsing error: ... bad conversion` and the line and column. For example `midiNote: 36.0` and `chokeGroup: null` both fail.
 - Quoted numbers convert (`"36"` reads as 36). Integers follow yaml-cpp rules, so a leading zero means octal: `midiNote: 036` reads as 30.
 - Booleans accept `true`/`false`, `yes`/`no` and `on`/`off`.
+- Floats must be finite. YAML's `.nan`, `.inf` and `-.inf` fail the load with, for example, `flamkit.yaml line 19: gain is .nan, but it must be a finite number`. A value too large for a float, such as `1e39`, fails as a bad conversion.
 - An empty or `~` string value reads as the literal text `null`. Omit the key, or write `""`.
 
 ---
@@ -218,7 +219,7 @@ Loading fails, and `FlamKitLoader::getLastError()` explains why, when:
 - the file is missing or empty, or its extension is not `.yaml`/`.yml`;
 - it is not valid YAML, or its top level is not a map;
 - `formatVersion` is malformed or newer than supported;
-- any value has the wrong type (see [Value parsing](#value-parsing));
+- any value has the wrong type, or a float is NaN or infinite (see [Value parsing](#value-parsing));
 - `name` is missing or empty;
 - there are no pieces, a piece has no articulations, or an articulation has no layers.
 
@@ -227,6 +228,8 @@ Nothing else is checked: MIDI note range, duplicate notes, velocity range order,
 ## What `saveKit` writes
 
 `FlamKitLoader::saveKit` writes `formatVersion` first, then every key in the tables above, including the ignored ones, so a kit loads back with the same values. Strings are double-quoted and escaped. Floats are written with the fewest digits that read back as the same value. Paths follow the [Paths](#paths) rules. Comments, unknown keys, `channels[].index` and the keys FlamKit does not read (such as `license`) are not preserved.
+
+`saveKit` checks the kit as the loader would, and writes nothing if the check fails. In particular it refuses a NaN or infinite number rather than writing a file that cannot be read back, and the error names the field, for example `Invalid kit data: pieces[0].articulations[0].layers[1].gain (piece "Snare") is not a finite number (it is NaN or infinite)`.
 
 ---
 
