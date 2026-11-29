@@ -469,6 +469,173 @@ TEST_CASE ("a pre-variant install still counts as installed", "[repository][inst
 }
 
 // =============================================================================
+// Installed variants at load time (what the plugin switches between)
+// =============================================================================
+
+namespace {
+
+/** Writes an install the way installVariant() leaves one: <kits>/<id>@<rate>[-<depth>]/
+    <folder>/flamkit.yaml plus flamkit-install.json. Returns the kit file. */
+juce::File writeInstall (const juce::File& kitsRoot, const juce::String& kitId, int rate,
+                         const juce::String& depth, bool native, const juce::String& folder = "Kit")
+{
+    KitVariant v = makeVariant (rate, depth.toRawUTF8(), native);
+    kitindex::InstalledVariant iv;
+    iv.dir              = kitsRoot.getChildFile (kitindex::installDirName (kitId, v));
+    iv.kitYaml          = iv.dir.getChildFile (folder + "/flamkit.yaml");
+    iv.kitId            = kitId;
+    iv.kitName          = "Test Kit";
+    iv.version          = "1.0";
+    iv.depth            = depth;
+    iv.sampleRate       = rate;
+    iv.nativeSampleRate = 44100;
+    iv.isNative         = native;
+    REQUIRE (iv.kitYaml.getParentDirectory().createDirectory());
+    REQUIRE (iv.kitYaml.replaceWithText ("name: \"Test Kit\"\npieces: []\n"));
+    REQUIRE (iv.dir.getChildFile (kitindex::kInstallManifestName).replaceWithText (juce::JSON::toString (kitindex::toVar (iv))));
+    return iv.kitYaml;
+}
+
+} // namespace
+
+TEST_CASE ("install directory names parse back into kit id, rate and depth", "[repository]")
+{
+    juce::String id, depth;
+    int rate = 0;
+    CHECK (kitindex::parseInstallDirName ("drskit@48000-full", id, rate, depth));
+    CHECK (id == "drskit");
+    CHECK (rate == 48000);
+    CHECK (depth == "full");
+    CHECK (kitindex::parseInstallDirName ("drskit@44100", id, rate, depth));
+    CHECK (rate == 44100);
+    CHECK (depth.isEmpty());
+
+    // Round trip with installDirName().
+    const auto v = makeVariant (88200, "lite", false);
+    CHECK (kitindex::parseInstallDirName (kitindex::installDirName ("k", v), id, rate, depth));
+    CHECK ((id == "k" && rate == 88200 && depth == "lite"));
+
+    for (const char* bad : { "drskit", "drskit@", "@48000", "drskit@full", "drskit@48k-full", "drskit@48000-",
+                             "drskit@0-full", "drskit@48000-../x", "../x@48000" })
+    {
+        INFO (bad);
+        CHECK_FALSE (kitindex::parseInstallDirName (bad, id, rate, depth));
+    }
+
+    // From a saved kit path, even when the file is gone (sessions saved before the identity
+    // was stored); the nearest enclosing install directory wins.
+    CHECK (kitindex::variantIdentityFromPath ("/home/u/.config/FlamKit/kits/drskit@48000-lite/DRSKit/flamkit.yaml", id, depth));
+    CHECK ((id == "drskit" && depth == "lite"));
+    CHECK (kitindex::variantIdentityFromPath ("C:\\Users\\u\\FlamKit\\kits\\drskit@44100\\DRSKit\\flamkit.yaml", id, depth));
+    CHECK ((id == "drskit" && depth.isEmpty()));
+    CHECK_FALSE (kitindex::variantIdentityFromPath ("/home/u/kits/MyKit/flamkit.yaml", id, depth));
+    CHECK_FALSE (kitindex::variantIdentityFromPath ("/home/u/drskit@48000-full", id, depth));   // that is the file itself
+}
+
+TEST_CASE ("a kit file maps to its install only when the manifest names it", "[repository][install]")
+{
+    TempRoot tmp;
+    const auto yaml48 = writeInstall (tmp.kits(), "testkit", 48000, "full", false);
+
+    auto iv = kitindex::findInstallOf (yaml48);
+    REQUIRE (iv.has_value());
+    CHECK (iv->kitId == "testkit");
+    CHECK (iv->depth == "full");
+    CHECK (iv->sampleRate == 48000);
+    CHECK (iv->dir == tmp.kits().getChildFile ("testkit@48000-full"));
+
+    // A second kit file inside the same install is not that variant.
+    auto stray = yaml48.getParentDirectory().getSiblingFile ("Other/flamkit.yaml");
+    REQUIRE (stray.getParentDirectory().createDirectory());
+    REQUIRE (stray.replaceWithText ("name: Other\n"));
+    CHECK_FALSE (kitindex::findInstallOf (stray).has_value());
+
+    // Kits without install metadata: hand-made, exported, pre-variant installs.
+    auto plain = tmp.dir.getChildFile ("library/MyKit/flamkit.yaml");
+    REQUIRE (plain.getParentDirectory().createDirectory());
+    REQUIRE (plain.replaceWithText ("name: Mine\n"));
+    CHECK_FALSE (kitindex::findInstallOf (plain).has_value());
+
+    auto legacy = tmp.kits().getChildFile ("oldkit/Old Kit/flamkit.yaml");
+    REQUIRE (legacy.getParentDirectory().createDirectory());
+    REQUIRE (legacy.replaceWithText ("name: Old\n"));
+    CHECK_FALSE (kitindex::findInstallOf (legacy).has_value());
+
+    CHECK_FALSE (kitindex::findInstallOf (tmp.kits().getChildFile ("gone@48000/Kit/flamkit.yaml")).has_value());
+}
+
+TEST_CASE ("installed siblings are found by kit id and exact depth", "[repository][install]")
+{
+    TempRoot tmp;
+    const auto yaml44 = writeInstall (tmp.kits(), "testkit", 44100, "full", true);
+    const auto yaml48 = writeInstall (tmp.kits(), "testkit", 48000, "full", false);
+    const auto lite48 = writeInstall (tmp.kits(), "testkit", 48000, "lite", false);
+    writeInstall (tmp.kits(), "testkit2", 48000, "full", false);   // a prefix-sharing other kit
+
+    // Roots may be kits roots or install directories (library entries); duplicates collapse.
+    const juce::Array<juce::File> roots { tmp.kits(), tmp.kits().getChildFile ("testkit@48000-full"),
+                                          tmp.dir.getChildFile ("does-not-exist") };
+    const auto full = kitindex::findInstalledVariants (roots, "testkit", "full");
+    REQUIRE (full.size() == 2);
+    CHECK (full[0].kitYaml == yaml44);
+    CHECK (full[1].kitYaml == yaml48);
+
+    const auto lite = kitindex::findInstalledVariants (roots, "testkit", "lite");
+    REQUIRE (lite.size() == 1);
+    CHECK (lite[0].kitYaml == lite48);
+
+    CHECK (kitindex::findInstalledVariants (roots, "testkit").size() == 3);
+    CHECK (kitindex::findInstalledVariants (roots, "testkit", "").empty());
+    CHECK (kitindex::findInstalledVariants (roots, "../testkit").empty());
+
+    // Choice among one depth: session rate, else the requested rate, else native, else first.
+    CHECK (full[(size_t) kitindex::chooseInstalledVariant (full, 48000, 44100)].sampleRate == 48000);
+    CHECK (full[(size_t) kitindex::chooseInstalledVariant (full, 44100, 48000)].sampleRate == 44100);
+    CHECK (full[(size_t) kitindex::chooseInstalledVariant (full, 96000, 48000)].sampleRate == 48000);
+    CHECK (full[(size_t) kitindex::chooseInstalledVariant (full, 0, 48000)].sampleRate == 48000);
+    CHECK (full[(size_t) kitindex::chooseInstalledVariant (full, 96000, 0)].sampleRate == 44100);   // native
+    CHECK (kitindex::chooseInstalledVariant (lite, 44100, 0) == 0);
+    CHECK (kitindex::chooseInstalledVariant ({}, 48000, 48000) == -1);
+}
+
+TEST_CASE ("the browser offers the session-rate variant only when another rate is installed", "[repository]")
+{
+    auto result = kitindex::parseIndex (v2Index(), "r");
+    REQUIRE (result.kits.size() == 1);
+    auto entry = result.kits[0];
+    auto mark = [&] (int rate, const char* depth) {
+        for (auto& v : entry.variants)
+            if (v.sampleRate == rate && v.depth == depth)
+                v.isInstalled = true;
+        entry.isInstalled = true;
+    };
+    auto offered = [&] (double rate, const juce::String& depth = {}) -> juce::String {
+        const int i = kitindex::sessionRateUpgrade (entry, rate, depth);
+        return i < 0 ? juce::String ("-") : entry.variants[(size_t) i].key();
+    };
+
+    CHECK (offered (48000.0) == "-");            // nothing installed: the normal Download button
+    mark (44100, "lite");
+    CHECK (offered (48000.0) == "48000-lite");   // same depth as the installed copy
+    CHECK (offered (44100.0) == "-");            // already at the session rate
+    CHECK (offered (0.0) == "-");                // rate unknown
+    CHECK (offered (96000.0) == "-");            // no such variant in the index
+    CHECK (offered (48000.0, "full") == "48000-lite");   // full not installed: use what is
+    mark (48000, "lite");
+    CHECK (offered (48000.0) == "-");
+    mark (44100, "full");
+    CHECK (offered (48000.0, "full") == "48000-full");
+    CHECK (offered (48000.0, "lite") == "-");
+
+    CHECK (kitindex::formatSampleRate (44100) == "44.1 kHz");
+    CHECK (kitindex::formatSampleRate (48000) == "48 kHz");
+    CHECK (kitindex::formatSampleRate (22050) == "22.05 kHz");
+    CHECK (kitindex::formatSampleRate (0).isEmpty());
+    CHECK (kitindex::toWholeHz (44100.0004) == 44100);
+    CHECK (kitindex::toWholeHz (-1.0) == 0);
+}
+
+// =============================================================================
 // Pre-upload check of a real release archive (opt-in, hidden from the default run)
 // =============================================================================
 
