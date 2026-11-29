@@ -16,13 +16,18 @@ namespace {
 constexpr int kDownloadChunkBytes = 65536;
 /** Minimum percentage-point change before a progress notification is posted. */
 constexpr float kProgressThreshold = 0.01f;
+/** Download cap when the index states no size: JUCE's ZipFile has no ZIP64
+    support, so no larger archive can be installed (scripts/package_kit.py
+    enforces the same ceiling). */
+constexpr int64_t kMaxArchiveBytes = 0xFFFFFFFE;
 
 /**
  * Append the body of `url` to `out`. Checks the HTTP status (any 2xx; local
- * file:// URLs have none) and, when `expectSize` > 0, the byte count.
+ * file:// URLs have none) and, when `expectSize` > 0, the byte count. Stops
+ * before writing past `expectSize` or past `limit` bytes in all (`done`).
  */
 juce::Result fetchInto (const juce::String& url, juce::OutputStream& out, int64_t expectSize,
-                        int64_t& done, int64_t total,
+                        int64_t& done, int64_t total, int64_t limit,
                         const RepositoryManager::ProgressFn& progress,
                         const std::atomic<bool>& cancel)
 {
@@ -50,6 +55,11 @@ juce::Result fetchInto (const juce::String& url, juce::OutputStream& out, int64_
         const auto n = stream->read (chunk.getData(), kDownloadChunkBytes);
         if (n <= 0)
             break;
+        const bool overPart = expectSize > 0 && got + n > expectSize;
+        if (overPart || done + n > limit)
+            return juce::Result::fail ("Download is larger than its limit of "
+                                       + juce::String (overPart ? expectSize : limit)
+                                       + " bytes (the size the index states, else 4 GiB); refusing " + url);
         if (! out.write (chunk.getData(), (size_t) n))
             return juce::Result::fail ("Cannot write the download to disk (disk full?)");
         got  += n;
@@ -479,6 +489,10 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         for (const auto& p : parts)
             total = (p.sizeBytes > 0 && total >= 0) ? total + p.sizeBytes : -1;
     }
+    // Byte cap, so a hostile index cannot fill the disk before the checksum is checked.
+    const int64_t limit = total > 0 ? total : kMaxArchiveBytes;
+    if (limit > kMaxArchiveBytes)
+        return juce::Result::fail ("The archive is over 4 GiB, which FlamKit cannot unpack (no ZIP64 support)");
 
     {
         juce::FileOutputStream out (archive);
@@ -487,7 +501,7 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         int64_t done = 0;
         for (const auto& p : parts)
         {
-            auto r = fetchInto (p.url, out, p.sizeBytes, done, total, progress, cancel);
+            auto r = fetchInto (p.url, out, p.sizeBytes, done, total, limit, progress, cancel);
             if (r.failed())
                 return r;
         }

@@ -433,6 +433,33 @@ TEST_CASE ("installs refuse unverifiable, corrupt, truncated or unsafe archives"
         auto r = install (mgr, entry, v, yaml);
         CHECK (r.failed());
     }
+    SECTION ("more bytes than the index states")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.sizeBytes = zip.getSize() - 100;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("larger than its limit of " + juce::String (v.sizeBytes)));
+    }
+    SECTION ("a part with more bytes than it states, no archive size")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.downloadUrl = {};
+        for (const auto& p : splitFile (zip, 2))
+            v.parts.push_back ({ fileUrl (p), p.getSize(), {} });
+        v.parts[0].sizeBytes -= 1;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("larger than its limit of " + juce::String (v.parts[0].sizeBytes)));
+    }
+    SECTION ("a stated size over the 4 GiB a zip can hold")
+    {
+        v.checksumSha256 = sha256Of (zip);
+        v.sizeBytes = int64_t (5) << 30;
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("over 4 GiB"));
+    }
     SECTION ("missing file")
     {
         v.checksumSha256 = sha256Of (zip);
