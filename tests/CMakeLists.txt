@@ -27,6 +27,8 @@ target_sources(flam-tests
         determinism_test.cpp    # FLA-53 / CTEST-2
         GoldenRenderTest.cpp    # FLA-56 / CTEST-5
         kit_demo_test.cpp       # flam-demo role mapping + sequence generation
+        repository_variants_test.cpp   # repo index variants, selection, installs
+        ${CMAKE_SOURCE_DIR}/Source/Repository/RepositoryManager.cpp
         ${FLAM_DEMO_SOURCES}
         ${FLAM_ENGINE_SOURCES})
 
@@ -54,6 +56,7 @@ target_link_libraries(flam-tests
         juce::juce_audio_processors
         juce::juce_audio_utils
         juce::juce_core
+        juce::juce_cryptography     # RepositoryManager: SHA-256 of downloads
         juce::juce_data_structures
         juce::juce_dsp
         juce::juce_events
@@ -88,3 +91,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 catch_discover_tests(flam-tests)
+
+# ---------------------------------------------------------------------------
+# Kit variant tooling (tools/kit_resample.py, scripts/package_kit.py): Python
+# unittest on small generated WAVs. Needs python3 >= 3.10 and ffmpeg.
+# ---------------------------------------------------------------------------
+find_package(Python3 3.10 COMPONENTS Interpreter QUIET)
+find_program(FLAM_FFMPEG ffmpeg)
+if(Python3_Interpreter_FOUND AND FLAM_FFMPEG)
+    add_test(NAME kit_variant_tools
+             COMMAND ${Python3_EXECUTABLE} -I -m unittest discover
+                     -s ${CMAKE_CURRENT_SOURCE_DIR}/python -p "test_*.py" -v)
+    set_tests_properties(kit_variant_tools PROPERTIES TIMEOUT 300)
+else()
+    message(STATUS "kit_variant_tools test skipped (needs python3 >= 3.10 and ffmpeg)")
+endif()

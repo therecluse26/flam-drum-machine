@@ -94,7 +94,7 @@ The plugin's kit browser opens a folder containing `flamkit.yaml`, or a file wit
 
 1. **Velocity Layers**: Cover 0.0-1.0 without gaps; adjacent layers can share a boundary value
 2. **Round Robin**: Provide 2-4 samples per velocity range to avoid the "machine gun" effect
-3. **Sample Format**: 24-bit WAV at 44.1 or 48 kHz. Every file in a multi-mic kit should have the full channel count: channel N of each file plays on mic channel N, and a mono file plays on the first channel only.
+3. **Sample Format**: 24-bit WAV at 44.1 or 48 kHz. Every file in a multi-mic kit should have the full channel count: channel N of each file plays on mic channel N, and a mono file plays on the first channel only. Record at one rate and publish the other as a derived variant; see [docs/kit-sample-rate-variants.md](../../docs/kit-sample-rate-variants.md).
 4. **Choke Groups**: Put open and closed hi-hats in the same choke group (e.g. group 0)
 5. **Envelopes**: Leave `sustainLevel` at 1.0 so samples play as recorded
 6. **Relative Paths**: Keep every sample inside the kit folder and use relative paths, so the folder can be moved or shared. Check a kit with `flam-demo --kit MyKit --check`, which reports missing files.

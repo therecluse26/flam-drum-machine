@@ -85,6 +85,116 @@ Implement decentralized kit distribution system inspired by Linux package manage
 }
 ```
 
+> The sketch above predates the implementation. The format that
+> `Source/Repository/KitIndex.h` actually parses is described next. It uses
+> `checksumSha256` (bare hex) and `sizeBytes`, has no `repository` wrapper,
+> and the top-level `name`/`description` are informational.
+
+### Sample-rate variants (index `formatVersion` 2) — implemented
+
+A kit can be downloaded in several **variants**. Each variant has a sample
+rate, a sampling depth and an archive of its own. Official kits ship their
+native rate (the master) plus a variant derived offline at the other common
+rate (44.1 ↔ 48 kHz). See `docs/kit-sample-rate-variants.md` for how to produce
+one.
+
+```json
+{
+  "formatVersion": 2,
+  "name": "FlamKit Official",
+  "kits": [
+    {
+      "id": "drskit", "name": "DRSKit", "version": "2.1", "license": "CC-BY-4.0",
+      "nativeSampleRate": 44100,
+
+      "downloadUrl": "https://…/DRSKit-2.1-lite.zip",
+      "sizeBytes": 724430780,
+      "checksumSha256": "752ab27c…",
+
+      "variants": [
+        { "sampleRate": 44100, "depth": "lite",
+          "downloadUrl": "https://…/DRSKit-2.1-lite.zip",
+          "sizeBytes": 724430780, "checksumSha256": "752ab27c…" },
+        { "sampleRate": 48000, "depth": "lite", "derivedFrom": 44100,
+          "downloadUrl": "https://…/DRSKit-2.1-48k-lite.zip",
+          "sizeBytes": 1073098058, "checksumSha256": "…" },
+        { "sampleRate": 48000, "depth": "full", "derivedFrom": 44100,
+          "parts": [ { "url": "https://…/DRSKit-2.1-48k-full.zip.00.part", "sizeBytes": 1992294400, "checksumSha256": "…" },
+                     { "url": "https://…/DRSKit-2.1-48k-full.zip.01.part", "sizeBytes": 729317761,  "checksumSha256": "…" } ],
+          "sizeBytes": 2721612161, "checksumSha256": "<sha256 of the joined archive>" }
+      ]
+    }
+  ]
+}
+```
+
+**Variant fields**
+
+| Field | Required | Meaning |
+|---|---|---|
+| `sampleRate` | yes | Positive integer Hz (for example 44100, 48000). |
+| `depth` | no | Sampling-depth label (`lite`, `full`, …), lower-cased, safe path component. Empty means the kit has only one depth. |
+| `downloadUrl` *or* `parts` | yes, exactly one | A single archive, or a split archive whose parts are fetched in order and concatenated (`cat *.part`). Each part has `url`, optional `sizeBytes` and optional `checksumSha256`. |
+| `sizeBytes` | recommended | Size of the whole archive. It is checked after the download and drives the progress bar. |
+| `checksumSha256` | **yes** | SHA-256 of the whole (joined) archive. A variant without it cannot be installed. Per-part checksums only help name the corrupt part. |
+| `derivedFrom` | no | The rate of the master this variant was resampled from. |
+| `native` | no | Explicit native flag. Default: `derivedFrom` is absent and `sampleRate == nativeSampleRate`. |
+
+Variants with an invalid rate, an unsafe depth, both or neither of
+`downloadUrl`/`parts`, or a duplicate `(sampleRate, depth)` are skipped with
+a warning. The rest of the kit is still used.
+
+**Kit fields added:** `nativeSampleRate` (falls back to a kit-level
+`sampleRate`) and `variants`.
+
+**`formatVersion` handling**
+
+- Missing means 1. `formatVersion` 1 entries (top-level
+  `downloadUrl`/`sizeBytes`/`checksumSha256` only) still work: the parser
+  turns them into one *legacy* variant (`isLegacy`), which installs where
+  pre-variant builds did (`kits/<id>/`).
+- A version newer than the client supports (2) is read best-effort and logs
+  a warning. Every future revision must be **additive**: new keys may appear,
+  but existing keys must keep their meaning. A breaking change needs a new
+  index file, not a new number in this one.
+- Clients before variants ignore `formatVersion` and `variants`. They keep
+  using the kit-level legacy fields, so a version 2 index should keep those
+  pointing at the native default archive. If an entry's `variants` are all
+  unusable, the parser falls back to those legacy fields.
+
+**Selection** (`kitindex::selectVariant`). Tiers, in order:
+
+1. The variant whose rate equals the preferred rate, rounded to whole Hz.
+2. Otherwise a native-rate variant.
+3. Otherwise the first downloadable variant.
+
+Within a tier the preferred depth wins, otherwise index order does. With no
+preference the first native variant is chosen, so list `lite` first to keep
+the lite-default download policy.
+
+**Install layout and metadata**
+
+```
+<userAppData>/FlamKit/kits/<id>/                # legacy (pre-variant) installs
+<userAppData>/FlamKit/kits/<id>@<rate>[-<depth>]/
+    flamkit-install.json                       # written by RepositoryManager
+    <archive top folder>/flamkit.yaml
+```
+
+`flamkit-install.json` has these fields: `kind: "flamkit-install"`,
+`schema: 1`, `kitId`, `kitName`, `version`, `sampleRate`, `depth`,
+`nativeSampleRate`, `isNative`, `checksumSha256`, `sourceUrl`, `repoName`,
+`kitFile` (relative path) and `installedAt`. Variants of one kit can sit side
+by side. They are related through `kitId` and `nativeSampleRate`. A kit's
+`isInstalled` means that some copy of it is on disk, whether a variant or a
+legacy install. Each `KitVariant::isInstalled` tracks that exact variant.
+
+**Not yet implemented: automatic switching.** When the host's sample rate
+changes, the plugin should load the matching installed variant if there is
+one. The data that needs is `RepositoryManager::getInstalledVariants(id)` (or
+`kitindex::scanInstalled`), matched on `sampleRate`, together with
+`setPreferredSampleRate()` so that `downloadKit(id)` fetches the right rate.
+
 ### Class Structure
 
 ```cpp
@@ -450,10 +560,17 @@ Store repository configuration in `~/.flamkit/repositories.json`:
 2. **Checksum Verification**
    - Always verify SHA256 checksums after download
    - Reject kits with mismatched checksums
+   - *Implemented:* a download whose index entry has no well-formed
+     `checksumSha256` is refused. Before formatVersion 2, an empty checksum
+     skipped verification. Size and HTTP status are checked too.
 
 3. **Sandboxing**
    - Extract kits to dedicated directory
    - Validate kit structure before loading
+   - *Implemented:* kit ids and depth labels must be safe path components
+     (`[A-Za-z0-9._-]`, no leading dot). Archives containing symlinks, absolute
+     paths or `..` entries are refused. Extraction goes to a staging folder that
+     is moved into place only after it succeeds.
 
 4. **User Consent**
    - Require explicit user action for downloads
