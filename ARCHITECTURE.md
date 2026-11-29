@@ -64,7 +64,9 @@ Source/
 ├── Formats/
 │   └── FlamKitLoader.h/.cpp    ← flamkit.yaml (YAML) + .json parser ✅
 ├── Plugin/
-│   ├── PluginProcessor.h/.cpp  ← JUCE plugin entry; owns FlamEngine + Mixer ✅
+│   ├── PluginProcessor.h/.cpp  ← JUCE plugin entry; owns FlamEngine + Mixer + kit session ✅
+│   ├── KitLifecycle.h/.cpp     ← Kit loading/restore worker, session state, mixer reconfiguration ✅
+│   ├── KitSession.h/.cpp       ← KitReference, kit search, library settings (kitPaths/lastLoadedKit) ✅
 │   └── PluginEditor.h/.cpp     ← Plugin UI (drum pads, tabs, kit browser window) ✅
 └── UI/
     ├── ChannelStripComponent.h     ← Per-channel fader/pan/mute/solo + FX button ✅
@@ -118,7 +120,7 @@ Manages the voice pool and kit metadata.
 - Voice allocation: linear scan via `findFreeVoice()` + LRU stealing
 - **Choke groups:** when a new note triggers a choke group, `handleChokeGroup()` stops all voices in that group except the new one
 - **Round-robin:** per-MIDI-note `RecentSampleHistory` (ring buffer, 10 entries) prevents immediate repetition; `findBestLayer()` selects from available `SampleLayer`s weighted away from recent plays
-- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` — called from a background thread launched in `PluginEditor`; guarded by `isKitLoading` atomic. Audio thread checks `isKitLoading` before voice allocation
+- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` — called (via `FlamEngine::loadKit(File)`) from the processor's kit-session worker thread (`KitLifecycle`, §9); guarded by `isKitLoading` atomic. Audio thread checks `isKitLoading` before voice allocation
 - **SpinLock:** `voiceLock` guards the `voices` vector at 8 call sites in voice management. Note: spin-locks are real-time safe (no OS yield) but add latency under contention — see RT-safety rules §4
 
 ### SampleVoice (`Source/Core/SampleVoice.h`, `SampleVoice.cpp`) ✅
@@ -179,15 +181,19 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 |--------|-------|----------|-----------------|
 | Audio thread | DAW / JUCE | Realtime | Reads atomics; polls `SampleStreamingManager::dataFifo` |
 | Streaming thread | `SampleStreamingManager` | High | `requestFifo` (in), `dataFifo` (out) — both lock-free |
-| Kit-load thread | `juce::Thread::launch()` in `PluginEditor` | Normal | `isKitLoading` atomic; `loadKit()` on `VoiceManager` |
-| UI / message thread | JUCE message loop | Normal | Writes atomics read by audio thread; reads meter atomics |
+| Kit-session worker | `FlamAudioProcessor::KitLifecycle` (one `std::thread` per processor, joined in its destructor) | Normal | Request queue + `sessionMutex`/condition variables; calls `FlamEngine::loadKit()`/`clearKit()`; rebuilds the mixer under `suspendProcessing()` (real time) or the callback lock (offline) |
+| Kit preload thread | `VoiceManager::loadKit()` (engine-internal) | Normal | `isKitLoading` atomic; the session worker polls `FlamEngine::isKitLoaded()` |
+| UI / message thread | JUCE message loop | Normal | Writes atomics read by audio thread; reads meter atomics; requests kit loads via `FlamAudioProcessor::loadKit()` and listens to the processor's `ChangeBroadcaster` |
 
 **State ownership rules:**
 
 - `voices` vector in `VoiceManager` — audio thread primary; mutations guarded by `voiceLock` (SpinLock)
-- `currentKit` in `VoiceManager` — written by kit-load thread under `isKitLoading` flag; audio thread must not access during load
+- `currentKit` in `VoiceManager` — swapped by the caller of `loadKit()` (the kit-session worker) under `voiceLock`; its samples are filled by the preload thread while `isKitLoading` is set; audio thread must not access during load
 - All DSP parameters (`std::atomic<float/bool>`) — written by UI thread, read by audio thread
 - Peak/level meters (`std::atomic<float>` in Mixer channels, `LevelMeter.h:156`, `PeakMeter.h:174`) — written by audio thread, read by UI timer
+- Mixer channel layout (`Mixer::channels`) — rebuilt only by the kit-session worker (or an offline `processBlock`) while no block can run; `Mixer::channelsLock` (`ReadWriteLock`) guards it against UI/state readers, which take the read lock; `Mixer::process()` takes no lock and reads the channel count from an atomic
+- Kit session (current kit, status, reference, pending mixer state) — owned by `KitLifecycle`, guarded by `sessionMutex`; the editor reads it only through `FlamAudioProcessor::getKitSnapshot()`
+- Lock order, outermost first: processor callback lock → `mixerConfigMutex` → `sessionMutex` → `Mixer::channelsLock`. The host wrapper holds the callback lock around every block (standard JUCE); the worker takes it only for the instant `suspendProcessing()` needs to flip its flag. A real-time `processBlock` takes none of the other three; an offline one may, to finish a pending kit load (§9)
 
 **Lock-free FIFO protocol (`AbstractFifo`):**
 
@@ -234,7 +240,9 @@ Mixer::process(internalBuffer, allOutputBuses, numSamples)
 - Per-channel atomics: volume, pan, solo, mute, peak level, clip detection
 - Master bus: volume, peak atomics + full FX chain (`TenBandGraphicEQ` → `SaturationProcessor` → `CompressorProcessor` → `LimiterProcessor`)
 
-APVTS master parameters (`masterVolume`, EQ bands, compressor settings) are mirrored into `Mixer` via `PluginProcessor::updateEngineParameters()` using the `setMaster*()` setters (FLA-69).
+APVTS master parameters (`masterVolume`, EQ bands, compressor settings) are mirrored into `Mixer` via `PluginProcessor::updateEngineParameters()` using the `setMaster*()` setters (FLA-69). The mirror runs every block, so edits to those master controls made directly on the mixer (mixer-panel master strip) are overwritten by the parameter values; master saturation and limiter have no parameter and keep their mixer values.
+
+Channel layout changes (`setNumChannels`) take `channelsLock` for writing and happen only while no block can run (§5, §9). Per-channel setters/getters and `getState`/`setState` take it for reading, so UI and state access are safe during a kit change; out-of-range channel indices are ignored (setters) or return defaults (getters). `setState` validates every value (non-finite → default, ranges clamped) and matches channels by index.
 
 ### MixerBus — deleted (FLA-73)
 
@@ -372,7 +380,34 @@ All 17 buses (1 stereo Main Mix + 16 mono individual channels) are declared **an
 | 10-band EQ | `eqBypass`, `eq31Hz`…`eq16kHz` (10 float params) |
 | Compressor | `compBypass`, `compAttack`, `compRelease`, `compHold`, `compThreshold`, `compRatio`, `compMakeupGain` |
 
-All parameters are exposed for full DAW automation. State is persisted via `getStateInformation()` / `setStateInformation()` using `AudioProcessorValueTreeState::state` serialized as XML.
+All parameters are exposed for full DAW automation. They are persisted as part of the session state below.
+
+### Session state (`getStateInformation()` / `setStateInformation()`) ✅
+
+The host blob is XML (`copyXmlToBinary`), versioned:
+
+```xml
+<FlamKitSession version="2">
+  <FLAM ...>                      <!-- APVTS parameters: exactly the v1 blob -->
+  <Kit path="/abs/.../flamkit.yaml" name="Kit Name" dirName="kit-dir"/>
+  <MixerState ...>                <!-- Mixer::getState(): master + one <Channel index=…> per strip -->
+</FlamKitSession>
+```
+
+- **Version 1 (legacy)** is a bare `<FLAM>` APVTS tree. It restores the parameters; the kit comes from the default (below), as it did when the editor chose it. Unknown root tags and unreadable blobs are ignored.
+- Version 2 children are looked up by type, so a later version that only adds nodes still restores. `<Kit>` is omitted while the session has no kit choice.
+
+**Kit ownership.** `FlamAudioProcessor` owns the kit through `KitLifecycle` (`Source/Plugin/KitLifecycle.*`; reference/search helpers in `KitSession.*`). `loadKit(File)` and `setStateInformation()` are safe from the message thread and return immediately; one worker thread per processor parses the kit, calls `FlamEngine::loadKit()`, waits for the preload, then rebuilds the mixer for the kit's channels. Requests carry a generation number; the newest request wins, and a superseded load never touches the mixer. Each change is broadcast through the processor's `ChangeBroadcaster`; the editor is only a client (`getKitSnapshot()` for status, kit metadata and errors) and never loads kits or owns threads. The kit is parsed once by the worker for metadata; `FlamEngine::loadKit(File)` parses it a second time internally (its only entry point takes a path).
+
+**Restore order.** Hosts call construct → `setStateInformation()` → `prepareToPlay()`, and may never open the editor. `setStateInformation()` applies the parameters at once and queues the kit restore; the `<MixerState>` is held as *pending* and applied only after the mixer has been rebuilt for the restored kit's channels (channel settings match by index). The rebuild happens while the processor is suspended (`suspendProcessing()`), so `processBlock` never sees a half-built mixer; UI readers are guarded by `Mixer::channelsLock`. `getStateInformation()` during a restore writes the pending `<MixerState>` verbatim, so an early save loses nothing; during a user kit load it writes the master section without the old kit's strips.
+
+**Finding the kit.** `<Kit>` holds the absolute path plus identity (kit `name` from the YAML, and `dirName`, the kit folder). If the path no longer exists, the search roots are tried: the folders containing the `kitPaths` library entries, and the repository install directory (`userApplicationDataDirectory/FlamKit/kits`). A match is `<root>/<dirName>/flamkit.yaml` whose kit name matches, or any `<root>/*/flamkit.yaml` with that kit name. When found, the session's reference is updated to the new path.
+
+**Missing kit.** If nothing matches, the status becomes `KitStatus::Missing`: the engine has no kit, the editor shows "Kit missing: <name>" in red with the path in the tooltip, the mixer is rebuilt to the saved layout with the saved settings, and the next save writes the same `<Kit>` and `<MixerState>` back. Another kit is never substituted.
+
+**Default kit.** `lastLoadedKit` (written only when the user picks a kit in the editor) is a default for a brand-new instance and nothing else: it is used only when the instance has no kit request at all — no restored `<Kit>`, no user load — at `prepareToPlay()`, `createEditor()`, or after a legacy / kit-less restore. It must be in the library (`kitPaths`); otherwise the first library kit is used. A restored session always wins, including when a host prepares before restoring (the restore supersedes the default load). Each instance has its own session, so two instances hold different kits. The standalone app (`Source/Plugin/StandaloneApp.cpp`) takes the same path: `StandalonePluginHolder` stores this blob as `filterState` in its own settings file on close/quit and calls `setStateInformation()` from it at startup, before audio starts.
+
+**Offline rendering.** When `isNonRealtime()` is true and a kit request is in flight, `processBlock` waits (up to 120 s, `KitLifecycle::offlineWaitTimeoutMs`) for the worker's result and applies it inline before rendering, so a bounce started straight after a session load does not start with silence. In this mode the worker rebuilds the mixer while holding the callback lock instead of suspending, so no offline block is silenced. Real-time processing never waits: it plays whatever is loaded and renders silence only for the few blocks the mixer rebuild is suspended. This covers the kit load only; whether the engine preloads whole samples for an offline render is configured on the engine separately.
 
 **`compLookahead` migration note (FLA-73):** The `comp_lookahead` APVTS parameter was removed because `SimpleCompressor::setLookahead()` was a no-op stub with no audible effect. `AudioProcessorValueTreeState` gracefully ignores unknown parameter keys when loading saved state, so pre-FLA-73 plugin presets load without crashing — the lookahead value is simply discarded.
 
