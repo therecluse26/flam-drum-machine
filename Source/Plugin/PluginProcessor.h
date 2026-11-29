@@ -94,6 +94,10 @@ public:
         that rate; the mixer is untouched. Any non-audio thread; returns without waiting. */
     void rescanKitVariants();
 
+    /** How long an offline (non-realtime) block waits for a kit still loading before it renders
+        without it and the snapshot carries a warning. Default 120 s; tests shorten it. */
+    void setOfflineKitWaitTimeout(int milliseconds);
+
     /** Implementation of the kit lifecycle (KitLifecycle.h); not part of the editor's API. */
     class KitLifecycle;
 

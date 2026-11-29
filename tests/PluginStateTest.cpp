@@ -758,9 +758,57 @@ TEST_CASE("An offline block never stalls behind a request that superseded a publ
 
     CHECK(elapsedMs < 10000.0);  // was the full 120 s offline timeout
     REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+    CHECK(p.getKitSnapshot().warning.isEmpty());  // the block did not give up on the kit
     CHECK(p.getKitSnapshot().status == KitStatus::Loaded);
     CHECK(p.getKitSnapshot().file == kitB);
     CHECK(p.getMixer()->getNumChannels() == 4);
+}
+
+TEST_CASE("An offline render that gives up on the kit says so", "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto kitFile = writeKit(scratch.root, "fixture-kit", "Fixture Kit", 2);
+    const auto session = makeSession(kitFile, 2);
+
+    juce::WaitableEvent releaseWorker;
+    FlamAudioProcessor offline;
+    offline.setKitLocations({ [] { return juce::File(); },
+                              [&] {
+                                  releaseWorker.wait(kLoadTimeoutMs);
+                                  return juce::Array<juce::File>();
+                              } });
+    offline.setOfflineKitWaitTimeout(300);
+    offline.setNonRealtime(true);
+    restore(offline, session);
+    prepare(offline);
+
+    const auto started = juce::Time::getMillisecondCounterHiRes();
+    const auto block = renderBlock(offline, true);
+    const auto elapsed = juce::Time::getMillisecondCounterHiRes() - started;
+    CHECK(elapsed >= 250.0);
+    CHECK(elapsed < 5000.0);
+    CHECK(block.getMagnitude(0, kBlockSize) < 1.0e-6f);  // rendered without the kit
+
+    auto snapshot = offline.getKitSnapshot();
+    CHECK(snapshot.status == KitStatus::Loading);
+    CHECK(snapshot.warning.contains("without the kit"));
+
+    // Later blocks of the same request do not wait again.
+    const auto again = juce::Time::getMillisecondCounterHiRes();
+    renderBlock(offline, true);
+    CHECK(juce::Time::getMillisecondCounterHiRes() - again < 200.0);
+
+    // The kit arrives; the warning stays (that render is still missing it) until the next load.
+    releaseWorker.signal();
+    REQUIRE(offline.waitForKitLoad(kLoadTimeoutMs));
+    snapshot = offline.getKitSnapshot();
+    CHECK(snapshot.status == KitStatus::Loaded);
+    CHECK(snapshot.warning.isNotEmpty());
+
+    offline.loadKit(kitFile);
+    REQUIRE(offline.waitForKitLoad(kLoadTimeoutMs));
+    CHECK(offline.getKitSnapshot().warning.isEmpty());
 }
 
 TEST_CASE("Kit changes are broadcast to listeners", "[plugin][state]")

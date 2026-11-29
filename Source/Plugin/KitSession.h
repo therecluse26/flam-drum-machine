@@ -84,6 +84,9 @@ struct KitSnapshot
     juce::File file;                     // where it was loaded from; empty unless Loaded
     std::shared_ptr<const DrumKit> kit;  // parsed metadata (pads, channels); null unless Loaded
     juce::String error;                  // reason for Missing / Failed
+    juce::String warning;                // an offline render went ahead without this request's
+                                         // kit (it was still loading when the offline wait ran
+                                         // out); kept until the next load or restore
     juce::uint32 generation = 0;         // increments on every load/restore/variant-switch request
     double hostSampleRate = 0.0;         // last prepareToPlay() rate; 0 before the first one
 };

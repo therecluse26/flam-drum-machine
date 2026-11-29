@@ -331,6 +331,11 @@ void FlamAudioProcessor::rescanKitVariants()
     kitLifecycle->rescanVariants();
 }
 
+void FlamAudioProcessor::setOfflineKitWaitTimeout(int milliseconds)
+{
+    kitLifecycle->setOfflineWaitTimeout(milliseconds);
+}
+
 // ============================================================================
 // State
 //

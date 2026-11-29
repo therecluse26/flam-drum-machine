@@ -127,6 +127,7 @@ void Lifecycle::requestLoad(const juce::File& kitFile)
         session.reference = KitReference::forFile(kitFile);
         session.pendingMixerState = juce::ValueTree();
         session.siblingRates.clear();
+        session.warning.clear();
 
         Request request;
         request.kind = Request::Kind::Load;
@@ -146,6 +147,7 @@ void Lifecycle::requestRestore(const KitReference& reference, const juce::ValueT
         session.reference = reference;
         session.pendingMixerState = mixerState.isValid() ? mixerState.createCopy() : juce::ValueTree();
         session.siblingRates.clear();
+        session.warning.clear();
 
         Request request;
         request.kind = Request::Kind::Restore;
@@ -181,6 +183,7 @@ void Lifecycle::requestDefaultIfIdle()
         session.reference = KitReference::forFile(kitFile);
         session.pendingMixerState = juce::ValueTree();
         session.siblingRates.clear();
+        session.warning.clear();
 
         Request request;
         request.kind = Request::Kind::Load;
@@ -252,6 +255,7 @@ KitSnapshot Lifecycle::getSnapshot() const
     snapshot.file = session.file;
     snapshot.kit = session.kit;
     snapshot.error = session.error;
+    snapshot.warning = session.warning;
     snapshot.generation = session.generation;
     snapshot.hostSampleRate = session.hostRate;
     return snapshot;
@@ -311,7 +315,8 @@ void Lifecycle::finishLoadForOfflineRender()
     // Loops because committing an outcome can start a follow-up variant switch (the host rate
     // changed while the kit loaded); the block must render with that one, too. One deadline
     // covers the whole chain.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(offlineWaitTimeoutMs);
+    const int timeoutMs = offlineWaitMs.load();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
     for (;;)
     {
@@ -328,9 +333,13 @@ void Lifecycle::finishLoadForOfflineRender()
 
             if (!ready)
             {
-                // Render with whatever is loaded rather than stalling every block.
+                // Render with whatever is loaded rather than stalling every block, and say so:
+                // the status stays Loading (it is), and the warning outlives the load.
                 session.offlineGaveUpGeneration = session.generation;
-                DBG("FLAM: kit load did not finish within the offline wait; rendering without it");
+                session.warning = "An offline render went ahead without the kit: it was still loading after "
+                                + juce::String(timeoutMs / 1000.0, 1) + " s";
+                lock.unlock();
+                processor.sendChangeMessage();
                 return;
             }
 

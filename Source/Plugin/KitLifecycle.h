@@ -93,8 +93,12 @@ public:
         mixer instead of silence. */
     void finishLoadForOfflineRender();
 
-    /** Upper bound for finishLoadForOfflineRender(); after it the block renders as-is. */
+    /** Default bound for finishLoadForOfflineRender(); after it the block renders as-is and the
+        snapshot carries a warning. Generous on purpose: an offline bounce has no deadline, a
+        bounce without its kit is useless, and kits normally load in well under a few seconds,
+        so this only ends a load that is stuck (a hung network drive, say). */
     static constexpr int offlineWaitTimeoutMs = 120 * 1000;
+    void setOfflineWaitTimeout(int milliseconds) noexcept { offlineWaitMs.store(juce::jmax(0, milliseconds)); }
 
 private:
     struct Request
@@ -145,6 +149,7 @@ private:
         juce::File file;
         std::shared_ptr<const DrumKit> kit;
         juce::String error;
+        juce::String warning;               // see KitSnapshot::warning
 
         juce::ValueTree pendingMixerState;  // restored mixer state not yet applied to the mixer
 
@@ -202,6 +207,7 @@ private:
 
     std::atomic<bool> loadInFlight{false};
     std::atomic<bool> exitRequested{false};
+    std::atomic<int> offlineWaitMs{offlineWaitTimeoutMs};
 
     // Worker-thread only: the kit the engine currently holds, so restoring a session that uses
     // the already-loaded kit re-applies the mixer without reloading samples.
