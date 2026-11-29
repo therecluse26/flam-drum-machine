@@ -87,13 +87,12 @@ juce::File makeKitZip (const juce::File& assets, const juce::String& name, const
     auto yaml = src.getChildFile ("flamkit.yaml");
     yaml.replaceWithText ("name: \"Test Kit\"\nsampleRate: " + marker + "\npieces: []\n");
     auto wav = src.getChildFile ("a.wav");
-    juce::MemoryBlock noise;
+    // Sized up front: MemoryBlock::append() reallocates per call, which is
+    // quadratic (minutes) under a sanitizer's allocator.
+    juce::MemoryBlock noise (300000);   // big enough that a 3-way split has real parts
     juce::Random rng (42);
-    for (int i = 0; i < 300000; ++i)   // big enough that a 3-way split has real parts
-    {
-        const auto b = (uint8_t) rng.nextInt (256);
-        noise.append (&b, 1);
-    }
+    for (size_t i = 0; i < noise.getSize(); ++i)
+        noise[i] = (char) rng.nextInt (256);
     wav.replaceWithData (noise.getData(), noise.getSize());
 
     juce::ZipFile::Builder builder;
