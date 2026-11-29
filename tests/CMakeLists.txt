@@ -31,6 +31,7 @@ target_sources(flam-tests
         ${CMAKE_SOURCE_DIR}/Source/Repository/RepositoryManager.cpp
         engine_streaming_test.cpp   # streaming, sample-accurate timing, one-shot hits
         sample_rate_converter_test.cpp   # converter quality per tier, exactness, determinism
+        dsp_test.cpp                # mixer DSP: block-size invariance, channels, heap calls
         AudioThreadAllocations.cpp  # heap-call counter for audio-thread scopes
         ${FLAM_DEMO_SOURCES}
         ${FLAM_ENGINE_SOURCES})

@@ -645,8 +645,8 @@ void FlamAudioProcessor::updateEngineParameters()
         if (eqBypassParam)
             perChannelMixer->setMasterEQEnabled(eqBypassParam->get());
 
-        // Only a gain that changed: setting a band (even to its current gain) makes the EQ
-        // recompute its filter coefficients on the next block, which allocates (in the DSP).
+        // Only a gain that changed: setting a band (even to its current gain) makes the EQ check
+        // its bands on the next block. Recomputing a band is allocation-free.
         const std::array<juce::AudioParameterFloat*, 10> eqBands {
             eq31HzParam, eq62HzParam, eq125HzParam, eq250HzParam, eq500HzParam,
             eq1kHzParam, eq2kHzParam, eq4kHzParam, eq8kHzParam, eq16kHzParam

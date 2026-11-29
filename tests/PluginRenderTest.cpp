@@ -268,11 +268,12 @@ void requireNoGarbage(const juce::AudioBuffer<float>& audio)
 
 void requireNoAudioThreadHeapCalls(const Render& r)
 {
+    // glibc interposing, or the sanitizer allocator's hooks: available in every Linux build,
+    // Debug, Release and sanitizers alike.
+    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));
     if (!flamtest::allocationCountingAvailable())
-    {
-        WARN("heap-call counting is unavailable in this build (sanitizer); skipped");
-        return;
-    }
+        SKIP("heap-call counting is unavailable on this platform");
+
     INFO("heap calls inside processBlock: " << r.heapCalls);
     REQUIRE(r.heapCalls == 0);
 }
@@ -626,14 +627,14 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
 
     if (effects == Effects::masterEQ)
     {
-        // The APVTS parameters drive it, through updateEngineParameters() every block.
+        // The APVTS parameters drive it, through updateEngineParameters() every block: the band
+        // changes reach the EQ on the audio thread.
         set("eq_enabled", 1.0f);
         set("eq_1khz", 4.0f);
         set("eq_62hz", -3.0f);
 
-        const auto first = play(p, { blockSize }, blockSize, {});
-        if (flamtest::allocationCountingAvailable())
-            WARN("heap calls in the first block after the EQ settings changed: " << first.heapCalls);
+        // The first block after the change computes the coefficients.
+        requireNoAudioThreadHeapCalls(play(p, { blockSize }, blockSize, {}));
     }
 
     if (effects == Effects::chain)
@@ -655,11 +656,9 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
             mixer.setChannelCompressorThreshold(ch, -24.0f);
         }
 
-        // The first block after a filter setting changes computes the EQ coefficients, which
-        // allocates in the DSP (TenBandGraphicEQ::updateCoefficients): keep it out of the count.
-        const auto first = play(p, { blockSize }, blockSize, {});
-        if (flamtest::allocationCountingAvailable())
-            WARN("heap calls in the first block after the EQ settings changed: " << first.heapCalls);
+        // The first block after the channel EQ settings changed (set from this thread, as the
+        // editor does) computes their coefficients.
+        requireNoAudioThreadHeapCalls(play(p, { blockSize }, blockSize, {}));
     }
 
     // A hit every ~20 ms, both pieces, every velocity layer: starts, retriggers, streams.
@@ -670,15 +669,17 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
     const auto r = play(p, { blockSize }, static_cast<int>(kHostRate * 1.5), hits);
     requireNoGarbage(r.audio);
     CHECK(r.audio.getMagnitude(0, 0, r.audio.getNumSamples()) > 0.01f);
-
-   #if JUCE_DEBUG
-    if (effects == Effects::masterEQ)
-    {
-        // The master EQ hands a stereo block to JUCE's mono IIR filter, which asserts on every
-        // block in debug builds, and logging the assertion allocates. Release builds count zero.
-        WARN("debug build, master EQ on: " << r.heapCalls << " heap calls (JUCE assertion logging)");
-        return;
-    }
-   #endif
     requireNoAudioThreadHeapCalls(r);
+
+    // Bands changed again mid-render, while voices sound: the master's through its parameters
+    // (on the audio thread), a channel's directly.
+    if (effects != Effects::none)
+    {
+        set("eq_1khz", -6.0f);
+        set("eq_16khz", 5.0f);
+        p.getMixer()->setChannelEQBandGain(0, 2, -4.0f);
+        const auto changed = play(p, { blockSize }, 4 * blockSize, { { 0, kKick, 90 }, { blockSize, kSnare, 70 } });
+        requireNoGarbage(changed.audio);
+        requireNoAudioThreadHeapCalls(changed);
+    }
 }

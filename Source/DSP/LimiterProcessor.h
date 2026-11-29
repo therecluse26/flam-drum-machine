@@ -39,8 +39,10 @@ public:
     /**
      * @brief Process audio through the limiter
      * @param buffer Audio buffer to process (modified in-place)
-     * @param numSamples Number of samples to process
+     * @param numSamples Number of samples to process (at most the buffer's)
      *
+     * Channels are linked: the envelope follows the loudest channel and every channel gets the
+     * same gain. The output does not depend on the block size.
      * Real-time safe, allocation-free. Early returns if bypassed.
      */
     void process(juce::AudioBuffer<float>& buffer, int numSamples);
