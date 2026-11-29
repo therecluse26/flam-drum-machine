@@ -24,8 +24,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0.0
-        decayTime: 0.5
-        sustainLevel: 0.0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.1
         layers:
           - sampleFile: Samples/Kick/kick_soft.wav
@@ -60,9 +60,9 @@ Different playing techniques (center, edge, rim, etc.)
 - `chokeGroup`: Group ID for mutually exclusive sounds (e.g., open/closed hi-hat). Use -1 for no choking.
 - `attackTime`: ADSR attack phase (seconds)
 - `holdTime`: ADSR hold phase (seconds)
-- `decayTime`: ADSR decay phase (seconds)
-- `sustainLevel`: ADSR sustain level (0.0-1.0)
-- `releaseTime`: ADSR release phase (seconds)
+- `decayTime`: ADSR decay phase (seconds). Only has an effect when `sustainLevel` is below 1.0.
+- `sustainLevel`: ADSR sustain level (0.0-1.0). **Use 1.0 for recorded drums.** A lower value fades every hit to that level over `decayTime`, on top of the decay already in the recording - a cymbal at 0.2 ends up 14 dB quieter than it was recorded. `flam-demo --list` warns about this.
+- `releaseTime`: ADSR release phase (seconds) - how quickly a hit dies away when it is choked or its note is released
 
 ### Sample Layers
 Individual audio files for velocity ranges and round-robin groups

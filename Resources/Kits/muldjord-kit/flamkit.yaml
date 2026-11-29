@@ -70,8 +70,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.1
         layers:
           - sampleFile: "samples/KdrumR/3-KdrumR.wav"
@@ -377,8 +377,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.1
         layers:
           - sampleFile: "samples/KdrumL/2-KdrumL.wav"
@@ -684,8 +684,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.1
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.05
         layers:
           - sampleFile: "samples/SnareRest1/1-SnareRest.wav"
@@ -921,8 +921,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.3
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.15
         layers:
           - sampleFile: "samples/Snare1/5-Snare.wav"
@@ -1228,8 +1228,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.1
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.05
         layers:
           - sampleFile: "samples/SnareRest2/1-SnareRest.wav"
@@ -1410,8 +1410,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.3
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.15
         layers:
           - sampleFile: "samples/Snare2/5-Snare.wav"
@@ -1717,8 +1717,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.2
         layers:
           - sampleFile: "samples/Tom4/1-Tom4.wav"
@@ -2024,8 +2024,8 @@ pieces:
         chokeGroup: 0
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.1
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.05
         layers:
           - sampleFile: "samples/HihatClosed/1-HihatClosed.wav"
@@ -2331,8 +2331,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.2
         layers:
           - sampleFile: "samples/Tom3/1-Tom3.wav"
@@ -2618,8 +2618,8 @@ pieces:
         chokeGroup: 0
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1
-        sustainLevel: 0.3
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.5
         layers:
           - sampleFile: "samples/HihatOpen/2-HihatOpen.wav"
@@ -2925,8 +2925,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.2
         layers:
           - sampleFile: "samples/Tom2/1-Tom2.wav"
@@ -3162,8 +3162,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 2
-        sustainLevel: 0.2
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 1.5
         layers:
           - sampleFile: "samples/CrashL/1-CrashL.wav"
@@ -3264,8 +3264,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 0.5
-        sustainLevel: 0
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.2
         layers:
           - sampleFile: "samples/Tom1/1-Tom1.wav"
@@ -3431,8 +3431,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1.5
-        sustainLevel: 0.1
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.8
         layers:
           - sampleFile: "samples/RideL/1-RideL.wav"
@@ -3568,8 +3568,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1.5
-        sustainLevel: 0.15
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 1
         layers:
           - sampleFile: "samples/China/1-China.wav"
@@ -3750,8 +3750,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1
-        sustainLevel: 0.1
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.6
         layers:
           - sampleFile: "samples/RideLBell/1-RideLBell.wav"
@@ -3777,8 +3777,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1
-        sustainLevel: 0.1
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.6
         layers:
           - sampleFile: "samples/RideRBell/1-RideRBell.wav"
@@ -3864,8 +3864,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 2
-        sustainLevel: 0.2
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 1.5
         layers:
           - sampleFile: "samples/CrashR/1-CrashR.wav"
@@ -4046,8 +4046,8 @@ pieces:
         chokeGroup: -1
         attackTime: 0.001
         holdTime: 0
-        decayTime: 1.5
-        sustainLevel: 0.1
+        decayTime: 0.0
+        sustainLevel: 1.0
         releaseTime: 0.8
         layers:
           - sampleFile: "samples/RideR/1-RideR.wav"
