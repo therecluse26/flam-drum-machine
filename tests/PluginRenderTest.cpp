@@ -17,6 +17,7 @@
 
 #include "Plugin/PluginProcessor.h"
 #include "Core/VoiceManager.h"
+#include "Core/SampleStreamingManager.h"
 #include "AudioThreadAllocations.h"
 
 #include <algorithm>
@@ -267,11 +268,12 @@ void requireNoGarbage(const juce::AudioBuffer<float>& audio)
 
 void requireNoAudioThreadHeapCalls(const Render& r)
 {
+    // glibc interposing, or the sanitizer allocator's hooks: available in every Linux build,
+    // Debug, Release and sanitizers alike.
+    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));
     if (!flamtest::allocationCountingAvailable())
-    {
-        WARN("heap-call counting is unavailable in this build (sanitizer); skipped");
-        return;
-    }
+        SKIP("heap-call counting is unavailable on this platform");
+
     INFO("heap calls inside processBlock: " << r.heapCalls);
     REQUIRE(r.heapCalls == 0);
 }
@@ -489,8 +491,14 @@ TEST_CASE("An offline block gives up on a rate rebuild that outlasts the wait, o
     CHECK(p.getKitSnapshot().warning.contains("without the kit"));
     CHECK(p.getKitSnapshot().status == KitStatus::Loaded);  // the session kit itself is loaded
 
+    // Past the plugin's deadline the engine does not wait either (the plugin turned its own wait
+    // off): the block returned while the engine was still rebuilding, which takes far longer
+    // than rendering one block.
+    CHECK(p.getEngine()->getNonRealtimeKitWaitMs() == 0);
+    CHECK_FALSE(p.getEngine()->isKitLoaded());
+
     // Later blocks of the same prepareToPlay do not wait again, however long the wait now is:
-    // the block returns while the engine is still rebuilding (which takes ~200 ms here).
+    // the block returns while the engine is still rebuilding.
     p.setOfflineKitWaitTimeout(kLoadTimeoutMs);
     if (p.getEngine()->isKitLoaded())
         WARN("the engine finished rebuilding before the second block; not checked");
@@ -505,6 +513,46 @@ TEST_CASE("An offline block gives up on a rate rebuild that outlasts the wait, o
     prepare(p, 44100.0, 512);
     const auto r = play(p, { 512 }, 512, { { 0, kKick, 100 } }).audio;
     CHECK(std::abs(r.getSample(0, 0)) > 0.01f);
+}
+
+TEST_CASE("An offline render whose streamed samples do not arrive in time carries a warning", "[plugin][render]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    // Hits longer than their preload, so they stream from disk.
+    const auto kit = writeRenderKit(scratch.root, "kit", kHostRate, 1.0);
+
+    FlamAudioProcessor p;
+    p.setKitLocations(noLocations());
+    prepare(p);
+    loadAndWait(p, kit);
+    auto& streaming = p.getEngine()->getVoiceManager()->getStreamingManager();
+    const auto serialBefore = p.getKitWarningSerial();
+
+    // A render that keeps up has no warning.
+    p.setNonRealtime(true);
+    play(p, { kPrepared }, static_cast<int>(kHostRate * 0.5), { { 0, kKick, 100 } });
+    CHECK(p.getKitSnapshot().warning.isEmpty());
+    CHECK(p.getKitWarningSerial() == serialBefore);
+
+    // Storage that stalls past the engine's (shortened) wait: the hit's tail plays as silence.
+    streaming.setNonRealtimeTimeoutMs(50);
+    streaming.setWorkersPaused(true);
+    play(p, { kPrepared }, static_cast<int>(kHostRate * 0.5), { { 0, kSnare, 100 } });
+    streaming.setWorkersPaused(false);
+    streaming.setNonRealtimeTimeoutMs(SampleStreamingManager::NON_REALTIME_TIMEOUT_MS);
+
+    REQUIRE(p.getEngine()->getStreamWaitTimeoutCount() > 0);
+    CHECK(p.getKitWarningSerial() != serialBefore);  // what the editor polls
+    const auto warning = p.getKitSnapshot().warning;
+    CHECK(warning.contains("has gaps"));
+    CHECK(warning.contains("did not arrive from disk in time"));
+    CHECK(p.getKitSnapshot().status == KitStatus::Loaded);
+
+    // Kept until the next load, which starts without it.
+    CHECK(p.getKitSnapshot().warning == warning);
+    loadAndWait(p, kit);
+    CHECK(p.getKitSnapshot().warning.isEmpty());
 }
 
 // ---------------------------------------------------------------------------
@@ -579,14 +627,14 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
 
     if (effects == Effects::masterEQ)
     {
-        // The APVTS parameters drive it, through updateEngineParameters() every block.
+        // The APVTS parameters drive it, through updateEngineParameters() every block: the band
+        // changes reach the EQ on the audio thread.
         set("eq_enabled", 1.0f);
         set("eq_1khz", 4.0f);
         set("eq_62hz", -3.0f);
 
-        const auto first = play(p, { blockSize }, blockSize, {});
-        if (flamtest::allocationCountingAvailable())
-            WARN("heap calls in the first block after the EQ settings changed: " << first.heapCalls);
+        // The first block after the change computes the coefficients.
+        requireNoAudioThreadHeapCalls(play(p, { blockSize }, blockSize, {}));
     }
 
     if (effects == Effects::chain)
@@ -608,11 +656,9 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
             mixer.setChannelCompressorThreshold(ch, -24.0f);
         }
 
-        // The first block after a filter setting changes computes the EQ coefficients, which
-        // allocates in the DSP (TenBandGraphicEQ::updateCoefficients): keep it out of the count.
-        const auto first = play(p, { blockSize }, blockSize, {});
-        if (flamtest::allocationCountingAvailable())
-            WARN("heap calls in the first block after the EQ settings changed: " << first.heapCalls);
+        // The first block after the channel EQ settings changed (set from this thread, as the
+        // editor does) computes their coefficients.
+        requireNoAudioThreadHeapCalls(play(p, { blockSize }, blockSize, {}));
     }
 
     // A hit every ~20 ms, both pieces, every velocity layer: starts, retriggers, streams.
@@ -623,15 +669,17 @@ TEST_CASE("processBlock makes no heap calls in real time", "[plugin][render][all
     const auto r = play(p, { blockSize }, static_cast<int>(kHostRate * 1.5), hits);
     requireNoGarbage(r.audio);
     CHECK(r.audio.getMagnitude(0, 0, r.audio.getNumSamples()) > 0.01f);
-
-   #if JUCE_DEBUG
-    if (effects == Effects::masterEQ)
-    {
-        // The master EQ hands a stereo block to JUCE's mono IIR filter, which asserts on every
-        // block in debug builds, and logging the assertion allocates. Release builds count zero.
-        WARN("debug build, master EQ on: " << r.heapCalls << " heap calls (JUCE assertion logging)");
-        return;
-    }
-   #endif
     requireNoAudioThreadHeapCalls(r);
+
+    // Bands changed again mid-render, while voices sound: the master's through its parameters
+    // (on the audio thread), a channel's directly.
+    if (effects != Effects::none)
+    {
+        set("eq_1khz", -6.0f);
+        set("eq_16khz", 5.0f);
+        p.getMixer()->setChannelEQBandGain(0, 2, -4.0f);
+        const auto changed = play(p, { blockSize }, 4 * blockSize, { { 0, kKick, 90 }, { blockSize, kSnare, 70 } });
+        requireNoGarbage(changed.audio);
+        requireNoAudioThreadHeapCalls(changed);
+    }
 }

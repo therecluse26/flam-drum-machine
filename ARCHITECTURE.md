@@ -56,12 +56,10 @@ Source/
 │   ├── ConvertedSampleCache.h/.cpp    ← Bounded cache of whole converted samples ✅
 │   └── Mixer.h/.cpp            ← Per-channel mixer with FX chain (16 buses) ✅
 ├── DSP/
-│   ├── TenBandGraphicEQ.h/.cpp ← 10-band graphic EQ (ISO 1/3-octave) ✅ (via Mixer)
+│   ├── TenBandGraphicEQ.h/.cpp ← 10-band graphic EQ (octave-spaced peaking bands) ✅ (via Mixer)
 │   ├── SaturationProcessor.h/.cpp  ← Soft-clip saturation ✅ (via Mixer)
-│   ├── CompressorProcessor.h/.cpp  ← Full-featured compressor ✅ (via Mixer)
-│   ├── LimiterProcessor.h/.cpp ← Brick-wall limiter ✅ (via Mixer)
-│   ├── SimpleEQ.h              ← Header-only EQ — orphaned, not included anywhere 🟡
-│   ├── SimpleCompressor.h      ← Header-only compressor — orphaned, not included anywhere 🟡
+│   ├── CompressorProcessor.h/.cpp  ← Compressor, channels linked ✅ (via Mixer)
+│   ├── LimiterProcessor.h/.cpp ← Brick-wall limiter, channels linked ✅ (via Mixer, master only)
 │   └── IRConvolver.h/.cpp      ← Convolution reverb — deferred to v1.1 (FLA-83) 🔵
 ├── Formats/
 │   └── FlamKitLoader.h/.cpp    ← flamkit.yaml (YAML) + .json parser ✅
@@ -206,7 +204,7 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 
 ### Current known violations
 
-- `VoiceManager::waitForKitLoaded()` / `waitForKitReady()` block on a condition variable — **test/CLI use only**. Do not call from the audio thread.
+- `VoiceManager::waitForKitLoaded()` / `waitForKitReady()` block on a condition variable — **test/CLI use**, plus the plugin's offline-block wait (`KitLifecycle::waitForOfflineRender()`, §9), which calls `waitForKitReady()` in short slices in non-realtime blocks only. Never from a real-time block.
 - Non-realtime rendering blocks the audio thread on disk data and on a kit load in progress by design (`setNonRealtime(true)`, offline bounce only), each bounded (see FlamEngine and SampleStreamingManager above).
 
 ---
@@ -260,9 +258,9 @@ fifo.finishedRead(size1 + size2);
 FlamEngine::processBlock()
   → internalBuffer (N-channel, kit-defined — pure voice rendering, no EQ/compression)
 Mixer::process(internalBuffer, allOutputBuses, numSamples)
-  ├─ per-channel strip: vol → pan → solo/mute → EQ → saturation → compressor → limiter
+  ├─ per-channel strip (mono): solo/mute → EQ → saturation → compressor → vol → pan
   │    MainMix channels: summed into stereo output (allOutputBuses[0..1])
-  │    Bus channels: written to corresponding mono bus (allOutputBuses[2..N+1])
+  │    Bus channels: copied unprocessed to their mono bus (allOutputBuses[2..N+1])
   └─ master section: EQ → saturation → compressor → limiter → masterVolume
   → DAW output: stereo Main Mix (channels 0–1) + up to 16 mono buses (channels 2–17)
 ```
@@ -275,9 +273,11 @@ Mixer::process(internalBuffer, allOutputBuses, numSamples)
 
 - `setNumChannels(int n, vector<String> names)` — configures N channel strips (1–16) from kit metadata
 - Per-channel `OutputDestination` enum: `MainMix` or `Bus1`–`Bus16`
-- Per-channel FX chain order: `TenBandGraphicEQ` → `SaturationProcessor` → `CompressorProcessor` → `LimiterProcessor`
+- Per-channel FX chain order (Main Mix channels, on a mono buffer): `TenBandGraphicEQ` → `SaturationProcessor` → `CompressorProcessor`. There is no per-channel limiter.
 - Per-channel atomics: volume, pan, solo, mute, peak level, clip detection
-- Master bus: volume, peak atomics + full FX chain (`TenBandGraphicEQ` → `SaturationProcessor` → `CompressorProcessor` → `LimiterProcessor`)
+- Master bus: volume, peak atomics + full FX chain on the stereo Main Mix (`TenBandGraphicEQ` → `SaturationProcessor` → `CompressorProcessor` → `LimiterProcessor`)
+
+Every processor processes exactly the `numSamples` frames it is given, its output does not depend on how the audio is split into blocks, and it treats every channel alike: the EQ keeps separate filter state per channel (up to two), and the compressor and limiter are linked (one envelope follows the loudest channel and every channel gets the same gain). Their setters store atomics and may be called from any thread, the audio thread included (the master section's are, from `updateEngineParameters()`); a change applies at the start of the next block without a heap call (§8).
 
 APVTS master parameters (`masterVolume`, EQ bands, compressor settings) are mirrored into `Mixer` via `PluginProcessor::updateEngineParameters()` using the `setMaster*()` setters (FLA-69). The mirror runs every block, so edits to those master controls made directly on the mixer (mixer-panel master strip) are overwritten by the parameter values; master saturation and limiter have no parameter and keep their mixer values.
 
@@ -287,14 +287,14 @@ Channel layout changes (`setNumChannels`) take `channelsLock` for writing and ha
 
 `MixerBus` (`Source/Core/MixerBus.h/.cpp`) was a 5-bus fixed routing layer predating `Mixer`. It was deleted in FLA-73. Master volume responsibility moved to `Mixer::setMasterVolume()`.
 
-### FX chain per channel (Mixer) ✅
+### FX chain (Mixer) ✅
 
-| Stage | Class | File |
-|-------|-------|------|
-| 10-band EQ | `TenBandGraphicEQ` | `Source/DSP/TenBandGraphicEQ.h/.cpp` |
-| Saturation | `SaturationProcessor` | `Source/DSP/SaturationProcessor.h/.cpp` |
-| Compression | `CompressorProcessor` | `Source/DSP/CompressorProcessor.h/.cpp` |
-| Limiting | `LimiterProcessor` | `Source/DSP/LimiterProcessor.h/.cpp` |
+| Stage | Class | File | Where |
+|-------|-------|------|-------|
+| 10-band EQ | `TenBandGraphicEQ` | `Source/DSP/TenBandGraphicEQ.h/.cpp` | channel strips, master |
+| Saturation | `SaturationProcessor` | `Source/DSP/SaturationProcessor.h/.cpp` | channel strips, master |
+| Compression | `CompressorProcessor` | `Source/DSP/CompressorProcessor.h/.cpp` | channel strips, master |
+| Limiting | `LimiterProcessor` | `Source/DSP/LimiterProcessor.h/.cpp` | master |
 
 ### Panning
 
@@ -357,23 +357,25 @@ DrumKit
 
 ### Processor design pattern
 
-Each DSP processor follows this interface:
+Each mixer DSP processor follows this interface:
 
 ```cpp
-void prepareToPlay(double sampleRate, int samplesPerBlock);  // allocate; set coefficients
-void processBlock(juce::AudioBuffer<float>& buffer);         // in-place; no allocation
-void reset();                                                 // clear state
+void prepareToPlay(double sampleRate, ...);                    // not real-time safe; resets state
+void process(juce::AudioBuffer<float>& buffer, int numSamples); // in place; no allocation
+void reset();
 ```
 
-Parameters are exposed as `std::atomic<T>` member variables. Processors call `updateIfNeeded()` at the start of `processBlock()` to apply pending parameter changes (coefficient recalculation stays off the audio thread hot path).
+`process()` touches exactly the first `numSamples` frames (never more than the buffer has) and gives the same output however the audio is split into blocks: tests render the same audio in blocks of 32, 64 and 512 frames, in irregular blocks and in one block, and require bit-identical output (`tests/dsp_test.cpp`). Multi-channel buffers are treated alike channel by channel: per-channel state (the EQ, up to `TenBandGraphicEQ::MAX_CHANNELS = 2`) or linked detection (compressor, limiter); never one channel's state carried into the next channel.
+
+Parameters are `std::atomic<T>` members; setters may be called from any thread, the audio thread included, while `process()` runs. Pending changes are applied at the start of the next block. The EQ recomputes the coefficients of the bands whose gain changed (RBJ peaking filters computed in place, no `juce::dsp::IIR::Coefficients` objects, which are heap-allocated) and keeps the filter state, so a gain change takes effect at a block boundary. Its cascade runs in double, sample by sample, with denormals flushed (`juce::ScopedNoDenormals`).
 
 ### Composition over inheritance
 
-DSP processors do not inherit from each other. `Mixer` composes `TenBandGraphicEQ`, `SaturationProcessor`, `CompressorProcessor`, and `LimiterProcessor` as members per channel strip. `FlamEngine` composes `SimpleEQ` and `SimpleCompressor` inline.
+DSP processors do not inherit from each other. `Mixer` composes `TenBandGraphicEQ`, `SaturationProcessor` and `CompressorProcessor` per channel strip, and those plus `LimiterProcessor` for the master section.
 
 ### JUCE DSP usage
 
-JUCE `juce::dsp::` components used: `IIR::Filter`, `Gain`, `Panner`, `Compressor`, `Limiter`, `Convolution`, `DelayLine`, `StateVariableTPTFilter`. All are prepared via `juce::dsp::ProcessSpec` in `prepareToPlay()`.
+The mixer's processors are plain C++ on `juce::AudioBuffer<float>`. Only `IRConvolver` (not yet used) uses `juce::dsp::` components: `Convolution`, `DelayLine`, `StateVariableTPTFilter`, prepared via `juce::dsp::ProcessSpec` in `prepareToPlay()`.
 
 ### Bypass pattern
 
@@ -414,7 +416,7 @@ Audio thread, allocation-free for any block the host sends (`tests/PluginRenderT
 
 1. **One render-mode verdict**: `KitLifecycle::blockRendersOffline(numSamples)` (below), called exactly once, since it also measures the host's block cadence. It is what the engine gets (`FlamEngine::setNonRealtime()`), and it alone decides whether the block may wait (step 4). A host flag left set after a bounce therefore never makes a real-time block wait for disk data.
 2. **Clear the whole host buffer.** Channels no bus owns, and buses with no mixer channel, stay silent. Before `prepareToPlay()` (prepared size 0) the block ends here: silent, its notes dropped.
-3. **Mirror the APVTS master parameters** into the mixer (`updateEngineParameters()`). An EQ band is set only when its gain changed, since setting one makes the EQ recompute its coefficients.
+3. **Mirror the APVTS master parameters** into the mixer (`updateEngineParameters()`). An EQ band is set only when its gain changed; the EQ recomputes that band's coefficients on the next block, allocation-free.
 4. **Offline only: wait for the kit** (`KitLifecycle::waitForOfflineRender()`, under **Offline rendering** below).
 5. **Render in sub-blocks** of at most the prepared size. `prepareToPlay()` sizes everything to it (the engine's `internalBuffer`, the mixer's FX buffers, `mixerOutputBuffer` for the full bus layout, the engine's stereo scratch, and the sub-block MIDI buffer). Each sub-block:
    - gets its own MIDI slice, with offsets relative to it; events before the block go to the first, events past its end to the last;
@@ -472,11 +474,13 @@ The host blob is XML (`copyXmlToBinary`), versioned:
 - *Rate changes.* `prepareToPlay()` passes its rate to `KitLifecycle::setHostSampleRate()`. When the loaded variant has a sibling at the new rate, a *Switch* request reloads the kit there on the worker: same reference while in flight (a save writes the committed variant and the live mixer), and the mixer strips are left as they are when the channels match (no suspend, no lock). A commit whose rate went stale starts the next switch under the same lock, so a waiter never sees the session idle on a stale variant. `FlamAudioProcessor::rescanKitVariants()` (called by the editor after a download of the session's kit) does the same for a newly installed rate.
 - *Editor.* The kit label shows the variant rate ("Kit · 48 kHz"), with a tooltip when only another rate is installed; downloads use the session rate (`RepositoryManager::setPreferredSampleRate()`), and the Browse tab names the installed rates and offers "Get 48 kHz" when the session rate is missing.
 
-**Offline rendering.** Before an offline block renders, `processBlock` waits for what it needs to play the session's kit (`KitLifecycle::waitForOfflineRender()`). One deadline covers all of it: up to 120 s by default (`KitLifecycle::offlineWaitTimeoutMs`; `setOfflineKitWaitTimeout()` for tests).
+**Offline rendering.** Before an offline block renders, `processBlock` waits for what it needs to play the session's kit (`KitLifecycle::waitForOfflineRender()`). One deadline covers all of it: up to 120 s by default (`KitLifecycle::offlineWaitTimeoutMs`; `setOfflineKitWaitTimeout()` for tests). This is the only kit wait: the processor turns the engine's own non-realtime wait off (`FlamEngine::setNonRealtimeKitWaitMs(0)`, §3), so a block past the plugin's deadline does not then wait inside the engine.
 - *A kit request in flight.* The block waits for the worker's result and applies it inline. A bounce started straight after a session load therefore does not start with silence. The wait follows the whole chain, including a variant switch that a commit starts.
-- *The engine's preloads.* A host that bounces at another rate calls `prepareToPlay(newRate)` and renders at once. Meanwhile the engine rebuilds every preload for the new rate on its kit-load thread and starts no note until all of them are published. `FlamEngine::isKitLoaded()` is false for exactly that time: `prepareToPlay()` sets it before returning, and the rebuild clears it only after the new rate is playable. The block polls it, after any kit request (a load replaces the rebuild), so the bounce's first notes sound.
+- *The engine's preloads.* A host that bounces at another rate calls `prepareToPlay(newRate)` and renders at once. Meanwhile the engine rebuilds every preload for the new rate on its kit-load thread and starts no note until all of them are published. `FlamEngine::isKitLoaded()` is false for exactly that time: `prepareToPlay()` sets it before returning, and the rebuild clears it only after the new rate is playable. After any kit request (a load replaces the rebuild), the block waits on `FlamEngine::waitForKitReady()` in 1 ms slices, so it wakes as soon as the engine publishes and still sees a kit request starting, the processor closing and its deadline; the bounce's first notes sound. The worker's wait for a load's preload (`waitForEnginePreload()`) is the same wait in 5 ms slices, ending when the request is superseded.
 
-If the wait runs out, the block renders as things are. `KitSnapshot::warning` then says the render went ahead without the kit (the editor tints the kit label) until the next load or restore. After a kit-request timeout the status stays Loading. After a rebuild timeout the warning names the rate. Later blocks do not wait again for the same request, or for the rebuild of the same `prepareToPlay()`. The bound is generous because a bounce has no deadline and is useless without its kit; it only ends a load that is stuck. In this mode the worker rebuilds the mixer while holding the callback lock instead of suspending, so no offline block is silenced; it only ever *tries* that lock, since an offline block may hold it while waiting for a request only the worker can produce. Real-time processing never waits: it plays whatever is ready and renders silence only for the few blocks the mixer rebuild is suspended (and drops notes while the engine rebuilds its preloads at a new rate). Whether the engine preloads whole samples for an offline render is configured on the engine separately.
+If the wait runs out, the block renders as things are. `KitSnapshot::warning` then says the render went ahead without the kit (the editor tints the kit label) until the next load or restore.
+
+*Gaps.* Once the kit is there, an offline block waits for streamed sample data too, up to the engine's per-block disk deadline (`SampleStreamingManager::NON_REALTIME_TIMEOUT_MS`, 60 s). A stream that misses it plays silence from there, and the engine counts it (`FlamEngine::getStreamWaitTimeoutCount()`). `getKitSnapshot()` compares that count with its value when the warning was last cleared and, when it grew, adds "An offline render has gaps: N streamed samples did not arrive from disk in time and played as silence" to `warning`. The render thread does nothing beyond the engine's counter (no message is posted from it: that would lock the message queue), so the editor polls `FlamAudioProcessor::getKitWarningSerial()` (the same lock-free counter) at 4 Hz and refreshes when it changes. A stream whose file keeps failing to open (`NON_REALTIME_GIVE_UP_FAILURES`) is given up without counting a timeout, so that kind of gap is not reported. After a kit-request timeout the status stays Loading. After a rebuild timeout the warning names the rate. Later blocks do not wait again for the same request, or for the rebuild of the same `prepareToPlay()`. The bound is generous because a bounce has no deadline and is useless without its kit; it only ends a load that is stuck. In this mode the worker rebuilds the mixer while holding the callback lock instead of suspending, so no offline block is silenced; it only ever *tries* that lock, since an offline block may hold it while waiting for a request only the worker can produce. Real-time processing never waits: it plays whatever is ready and renders silence only for the few blocks the mixer rebuild is suspended (and drops notes while the engine rebuilds its preloads at a new rate). Whether the engine preloads whole samples for an offline render is configured on the engine separately.
 
 *Which blocks count as offline* (`KitLifecycle::blockRendersOffline()`, once per host block; the same verdict holds for all of its sub-blocks and is what the engine is given): the host's `isNonRealtime()` flag, unless the blocks since the host last set it have arrived at real-time pace (1 s of audio taking at least 0.8 s of wall time). AU hosts set the flag through a property that can stay set after a bounce, and a real-time callback must not sit in a long wait. `FlamAudioProcessor::setNonRealtime()` forgets the measurement, so a freshly set flag is trusted. Limits: for the first second after the host sets the flag nothing is measured yet, so a stale flag can still make one block wait for a load started in that window; and an offline render at or below real-time speed is treated as real time for loads that start mid-render (no wait, and the rebuild suspends processing).
 

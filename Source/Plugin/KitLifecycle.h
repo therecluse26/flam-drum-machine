@@ -117,7 +117,10 @@ public:
      *     restored kit and mixer instead of silence;
      *   - the engine's preloads: after prepareToPlay() at a new rate the engine rebuilds them in
      *     the background and starts no note until they are all published (FlamEngine::
-     *     isKitLoaded() is false for exactly that time).
+     *     isKitLoaded() is false for exactly that time; FlamEngine::waitForKitReady() wakes
+     *     the wait when they are).
+     * The engine's own non-realtime wait is off (the processor turns it off), so this is the
+     * only one.
      * Past the deadline the block renders as-is and the snapshot carries a warning; later blocks
      * do not wait again for the same request, or for the rebuild of the same prepareToPlay().
      */
@@ -180,6 +183,7 @@ private:
         std::shared_ptr<const DrumKit> kit;
         juce::String error;
         juce::String warning;               // see KitSnapshot::warning
+        uint64_t streamTimeoutsBefore = 0;  // engine stream-wait timeouts when warning was cleared
 
         juce::ValueTree pendingMixerState;  // restored mixer state not yet applied to the mixer
 
@@ -200,6 +204,7 @@ private:
     };
 
     void startRequestLocked(Request request);  // sessionMutex held
+    void clearWarningsLocked();                // sessionMutex held: a new load or restore
     bool shouldSwitchLocked() const;           // sessionMutex held
     void startSwitchLocked();                  // sessionMutex held
     bool isSuperseded(juce::uint32 generation) const;
@@ -213,7 +218,9 @@ private:
     std::optional<Outcome> loadResolved(juce::uint32 generation, const juce::File& kitFile,
                                         bool reuseLoadedKit, bool clearEngineOnFailure = true);
     int sessionRateFor(int predictedRate) const;  // host rate if known, else the prediction
+    // Waits for the engine to publish what this request loaded; false once superseded.
     bool waitForEnginePreload(juce::uint32 generation);
+    static constexpr int supersededCheckMs = 5;
     void clearEngineKit();
     std::vector<juce::String> channelNamesFor(const DrumKit& kit) const;
 

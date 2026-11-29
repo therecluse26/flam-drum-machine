@@ -93,6 +93,13 @@ void Lifecycle::startRequestLocked(Request request)
     workerCv.notify_all();
 }
 
+void Lifecycle::clearWarningsLocked()
+{
+    // Stream-wait timeouts are counted by the engine; only those after this point are reported.
+    session.warning.clear();
+    session.streamTimeoutsBefore = processor.engine.getStreamWaitTimeoutCount();
+}
+
 bool Lifecycle::shouldSwitchLocked() const
 {
     // Only a committed, loaded variant, and only to a rate that is actually installed in its
@@ -127,7 +134,7 @@ void Lifecycle::requestLoad(const juce::File& kitFile)
         session.reference = KitReference::forFile(kitFile);
         session.pendingMixerState = juce::ValueTree();
         session.siblingRates.clear();
-        session.warning.clear();
+        clearWarningsLocked();
 
         Request request;
         request.kind = Request::Kind::Load;
@@ -147,7 +154,7 @@ void Lifecycle::requestRestore(const KitReference& reference, const juce::ValueT
         session.reference = reference;
         session.pendingMixerState = mixerState.isValid() ? mixerState.createCopy() : juce::ValueTree();
         session.siblingRates.clear();
-        session.warning.clear();
+        clearWarningsLocked();
 
         Request request;
         request.kind = Request::Kind::Restore;
@@ -183,7 +190,7 @@ void Lifecycle::requestDefaultIfIdle()
         session.reference = KitReference::forFile(kitFile);
         session.pendingMixerState = juce::ValueTree();
         session.siblingRates.clear();
-        session.warning.clear();
+        clearWarningsLocked();
 
         Request request;
         request.kind = Request::Kind::Load;
@@ -276,6 +283,19 @@ KitSnapshot Lifecycle::getSnapshot() const
     snapshot.kit = session.kit;
     snapshot.error = session.error;
     snapshot.warning = session.warning;
+
+    // An offline render whose disk reads timed out has gaps. The engine counts them (the render
+    // thread does nothing more), and the text is made here, off the audio thread.
+    const auto timeouts = processor.engine.getStreamWaitTimeoutCount();
+    if (const auto gaps = timeouts > session.streamTimeoutsBefore ? timeouts - session.streamTimeoutsBefore : 0; gaps > 0)
+    {
+        if (snapshot.warning.isNotEmpty())
+            snapshot.warning << "\n";
+        snapshot.warning << "An offline render has gaps: " << juce::String(static_cast<juce::int64>(gaps))
+                         << (gaps == 1 ? " streamed sample" : " streamed samples")
+                         << " did not arrive from disk in time and played as silence";
+    }
+
     snapshot.generation = session.generation;
     snapshot.hostSampleRate = session.hostRate;
     return snapshot;
@@ -450,33 +470,40 @@ bool Lifecycle::finishRequestsForOfflineRender(std::chrono::steady_clock::time_p
 
 bool Lifecycle::waitForEngineForOfflineRender(std::chrono::steady_clock::time_point deadline, int timeoutMs)
 {
-    // The engine rebuilds its preloads after prepareToPlay() at a new rate and signals nothing
-    // when done, so poll. Each prepareToPlay() is waited for once: after a timeout, later blocks
-    // render without waiting until the next one.
+    // The engine rebuilds its preloads after prepareToPlay() at a new rate. Each prepareToPlay()
+    // is waited for once: after a timeout, later blocks render without waiting until the next one.
+    // Only this (render) thread gives up, so the check holds for the whole wait.
     const auto prepare = prepareEpoch.load(std::memory_order_acquire);
-
-    std::unique_lock<std::mutex> lock(sessionMutex);
-    while (!processor.engine.isKitLoaded())
     {
+        const std::lock_guard<std::mutex> lock(sessionMutex);
         if (exitRequested.load() || session.offlineGaveUpPrepare == prepare)
+            return false;
+    }
+
+    // The engine's readiness wakes the wait at once. A kit request starting meanwhile, or the
+    // processor closing, signals nothing the engine waits on, so it is checked every millisecond.
+    for (;;)
+    {
+        const bool beforeDeadline = std::chrono::steady_clock::now() < deadline;
+        if (processor.engine.waitForKitReady(beforeDeadline ? 1 : 0))
+            return true;
+        if (exitRequested.load())
             return false;
         if (loadInFlight.load(std::memory_order_acquire))
             return true;  // a kit request: waitForOfflineRender() waits for it first
-
-        if (std::chrono::steady_clock::now() >= deadline)
-        {
-            session.offlineGaveUpPrepare = prepare;
-            session.warning = "An offline render went ahead without the kit: its samples were still being "
-                              "prepared for " + kitindex::formatSampleRate(kitindex::toWholeHz(session.hostRate))
-                            + " after " + juce::String(timeoutMs / 1000.0, 1) + " s";
-            lock.unlock();
-            processor.sendChangeMessage();
-            return false;
-        }
-
-        sessionCv.wait_for(lock, std::chrono::milliseconds(1));
+        if (!beforeDeadline)
+            break;
     }
-    return true;
+
+    {
+        const std::lock_guard<std::mutex> lock(sessionMutex);
+        session.offlineGaveUpPrepare = prepare;
+        session.warning = "An offline render went ahead without the kit: its samples were still being "
+                          "prepared for " + kitindex::formatSampleRate(kitindex::toWholeHz(session.hostRate))
+                        + " after " + juce::String(timeoutMs / 1000.0, 1) + " s";
+    }
+    processor.sendChangeMessage();
+    return false;
 }
 
 // ============================================================================
@@ -774,19 +801,15 @@ std::optional<Lifecycle::Outcome> Lifecycle::loadResolved(juce::uint32 generatio
 
 bool Lifecycle::waitForEnginePreload(juce::uint32 generation)
 {
-    // The engine's preload thread cannot be interrupted from here, but a newer request's
-    // engine.loadKit()/clearKit() cancels it, so just stop waiting when superseded.
-    std::unique_lock<std::mutex> lock(sessionMutex);
-
-    while (!processor.engine.isKitLoaded())
-    {
-        if (exitRequested.load() || session.generation != generation)
+    // Wakes the moment the engine has published (no kit request pending, which includes a rate
+    // rebuild that started meanwhile). The preload thread cannot be interrupted from here, but a
+    // newer request's engine.loadKit()/clearKit() cancels it, so stop waiting when superseded;
+    // nothing signals the engine's wait for that, so it is checked every few milliseconds.
+    while (!processor.engine.waitForKitReady(supersededCheckMs))
+        if (isSuperseded(generation))
             return false;
 
-        workerCv.wait_for(lock, std::chrono::milliseconds(5));
-    }
-
-    return !exitRequested.load() && session.generation == generation;
+    return !isSuperseded(generation);
 }
 
 void Lifecycle::clearEngineKit()

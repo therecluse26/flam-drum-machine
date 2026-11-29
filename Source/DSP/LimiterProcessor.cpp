@@ -32,44 +32,46 @@ void LimiterProcessor::process(juce::AudioBuffer<float>& buffer, int numSamples)
     // Calculate release coefficient
     const float releaseCoeff = std::exp(-1.0f / (release * static_cast<float>(sampleRate)));
 
-    // Process all channels
-    for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+    // Linked detection: one envelope follows the loudest channel, sample by sample, and every
+    // channel gets the same gain, so no channel passes the threshold and the balance is kept.
+    const int numChannels = buffer.getNumChannels();
+    const int frames = juce::jmin(numSamples, buffer.getNumSamples());
+    float* const* data = buffer.getArrayOfWritePointers();
+
+    for (int i = 0; i < frames; ++i)
     {
-        float* data = buffer.getWritePointer(ch);
+        float peak = 0.0f;
+        for (int ch = 0; ch < numChannels; ++ch)
+            peak = juce::jmax(peak, std::abs(data[ch][i]));
 
-        for (int i = 0; i < numSamples; ++i)
+        // Convert to dB (add small value to avoid log(0))
+        const float inputLevelDb = 20.0f * std::log10(peak + 1e-6f);
+
+        // Envelope follower with instant attack
+        if (inputLevelDb > envelope)
         {
-            const float input = data[i];
-
-            // Convert to dB (add small value to avoid log(0))
-            const float inputLevelDb = 20.0f * std::log10(std::abs(input) + 1e-6f);
-
-            // Envelope follower with instant attack
-            if (inputLevelDb > envelope)
-            {
-                // Instant attack for limiter
-                envelope = inputLevelDb;
-            }
-            else
-            {
-                // Release: signal below envelope
-                envelope = releaseCoeff * envelope + (1.0f - releaseCoeff) * inputLevelDb;
-            }
-
-            // Calculate gain reduction (hard limiting = infinite ratio)
-            float gainReductionDb = 0.0f;
-            if (envelope > threshold)
-            {
-                // Reduce by full amount over threshold
-                gainReductionDb = envelope - threshold;
-            }
-
-            // Convert gain reduction to linear
-            const float gain = std::pow(10.0f, -gainReductionDb / 20.0f);
-
-            // Apply gain
-            data[i] = input * gain;
+            // Instant attack for limiter
+            envelope = inputLevelDb;
         }
+        else
+        {
+            // Release: signal below envelope
+            envelope = releaseCoeff * envelope + (1.0f - releaseCoeff) * inputLevelDb;
+        }
+
+        // Calculate gain reduction (hard limiting = infinite ratio)
+        float gainReductionDb = 0.0f;
+        if (envelope > threshold)
+        {
+            // Reduce by full amount over threshold
+            gainReductionDb = envelope - threshold;
+        }
+
+        // Convert gain reduction to linear
+        const float gain = std::pow(10.0f, -gainReductionDb / 20.0f);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+            data[ch][i] *= gain;
     }
 }
 
