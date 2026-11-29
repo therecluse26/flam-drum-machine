@@ -8,6 +8,8 @@
 #include "../Core/FlamEngine.h"
 #include "../Core/Mixer.h"
 #include "KitSession.h"
+#include <array>
+#include <atomic>
 
 namespace flam {
 
@@ -39,15 +41,19 @@ public:
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
-    /** The host's render mode. A non-realtime block may wait for a kit still loading; that
-        wait is skipped when the blocks arrive at real-time pace despite the flag (a host that
-        left it set after a bounce), so a real-time callback does not stall. */
+    /** The host's render mode. A non-realtime block may wait for a kit still loading (or for
+        the engine's samples at a new rate), and the engine then waits for disk data; both are
+        skipped when the blocks arrive at real-time pace despite the flag (a host that left it
+        set after a bounce), so a real-time callback does not stall. */
     void setNonRealtime(bool shouldBeNonRealtime) noexcept override;
 
 #ifndef JucePlugin_PreferredChannelConfigurations
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
 #endif
 
+    /** Any block size, including 0 and blocks larger than prepareToPlay()'s, and any channel
+        count: a buffer with fewer channels than the layout gets the channels it has, extra
+        channels are silent. Before prepareToPlay() the block is silent. Allocation-free. */
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -152,8 +158,33 @@ private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void updateEngineParameters();
 
-    // Pre-allocated buffer for mixer stereo output (real-time safe)
-    juce::AudioBuffer<float> mixerOutputBuffer;
+    // processBlock() renders a host block in sub-blocks of at most preparedBlockSize frames,
+    // the size the engine and mixer were prepared for. Where each sub-block's audio goes in the
+    // host buffer (-1: not in the buffer), read once per host block.
+    struct OutputChannels
+    {
+        int mainLeft = -1;
+        int mainRight = -1;
+        std::array<int, Mixer::maxChannels> bus{};  // index 0 = Bus 1
+        int numBuses = 0;                           // mixer channels with a bus slot
+    };
+    OutputChannels findOutputChannels(const juce::AudioBuffer<float>& buffer) const;
+    void renderSubBlock(juce::AudioBuffer<float>& buffer, const OutputChannels& outputs,
+                        int startSample, int numSamples, juce::MidiBuffer& midi);
+
+    // MIDI bytes reserved for one sub-block's events (thousands of notes). A sub-block whose
+    // events would not fit ends at the first one that does not; the next starts there. Splitting
+    // at an event changes nothing (the engine's output is independent of block size), and
+    // nothing is allocated.
+    static constexpr int subBlockMidiBytes = 64 * 1024;
+
+    // 0 until prepareToPlay(): until then processBlock() renders silence.
+    std::atomic<int> preparedBlockSize{0};
+
+    // Sized in prepareToPlay() (real-time safe):
+    juce::AudioBuffer<float> mixerOutputBuffer;  // Main Mix (2) + one channel per possible bus
+    juce::AudioBuffer<float> engineScratch;      // the engine's legacy stereo output (unused)
+    juce::MidiBuffer subBlockMidi;               // one sub-block's events, offsets shifted
 
     // Kit loading worker + session kit state. Stopped (joined) first in the destructor, so it
     // never outlives the engine or mixer it drives.

@@ -331,6 +331,7 @@ void Lifecycle::prepareMixer(double sampleRate, int blockSize)
     preparedBlockSize = blockSize;
     blockSampleRate.store(sampleRate, std::memory_order_relaxed);
     processor.perChannelMixer->prepareToPlay(sampleRate, blockSize);
+    prepareEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // ============================================================================
@@ -376,21 +377,44 @@ bool Lifecycle::blockRendersOffline(int numSamples) noexcept
     return rendersOffline();
 }
 
-void Lifecycle::finishLoadForOfflineRender()
+void Lifecycle::waitForOfflineRender()
 {
-    // Loops because committing an outcome can start a follow-up variant switch (the host rate
-    // changed while the kit loaded); the block must render with that one, too. One deadline
-    // covers the whole chain.
+    // One deadline covers everything this block waits for.
     const int timeoutMs = offlineWaitMs.load();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
     for (;;)
     {
+        // A kit request first: loading a kit replaces whatever the engine was rebuilding.
+        if (isLoadInFlight())
+        {
+            if (!finishRequestsForOfflineRender(deadline, timeoutMs))
+                return;
+            continue;
+        }
+
+        if (processor.engine.isKitLoaded())
+            return;
+
+        // Returns when the engine is ready, or early when a kit request starts meanwhile.
+        if (!waitForEngineForOfflineRender(deadline, timeoutMs))
+            return;
+    }
+}
+
+bool Lifecycle::finishRequestsForOfflineRender(std::chrono::steady_clock::time_point deadline, int timeoutMs)
+{
+    // Loops because committing an outcome can start a follow-up variant switch (the host rate
+    // changed while the kit loaded); the block must render with that one, too.
+    for (;;)
+    {
         juce::uint32 target = 0;
         {
             std::unique_lock<std::mutex> lock(sessionMutex);
-            if (!session.inFlight.has_value() || session.offlineGaveUpGeneration == session.generation)
-                return;
+            if (exitRequested.load() || session.offlineGaveUpGeneration == session.generation)
+                return false;
+            if (!session.inFlight.has_value())
+                return true;
 
             const bool ready = sessionCv.wait_until(lock, deadline, [this] {
                 return exitRequested.load() || !session.inFlight.has_value()
@@ -406,11 +430,13 @@ void Lifecycle::finishLoadForOfflineRender()
                                 + juce::String(timeoutMs / 1000.0, 1) + " s";
                 lock.unlock();
                 processor.sendChangeMessage();
-                return;
+                return false;
             }
 
-            if (exitRequested.load() || !session.inFlight.has_value())
-                return;
+            if (exitRequested.load())
+                return false;
+            if (!session.inFlight.has_value())
+                return true;
 
             target = session.generation;
         }
@@ -420,6 +446,37 @@ void Lifecycle::finishLoadForOfflineRender()
         reconfigure(target);
         commit(target);
     }
+}
+
+bool Lifecycle::waitForEngineForOfflineRender(std::chrono::steady_clock::time_point deadline, int timeoutMs)
+{
+    // The engine rebuilds its preloads after prepareToPlay() at a new rate and signals nothing
+    // when done, so poll. Each prepareToPlay() is waited for once: after a timeout, later blocks
+    // render without waiting until the next one.
+    const auto prepare = prepareEpoch.load(std::memory_order_acquire);
+
+    std::unique_lock<std::mutex> lock(sessionMutex);
+    while (!processor.engine.isKitLoaded())
+    {
+        if (exitRequested.load() || session.offlineGaveUpPrepare == prepare)
+            return false;
+        if (loadInFlight.load(std::memory_order_acquire))
+            return true;  // a kit request: waitForOfflineRender() waits for it first
+
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            session.offlineGaveUpPrepare = prepare;
+            session.warning = "An offline render went ahead without the kit: its samples were still being "
+                              "prepared for " + kitindex::formatSampleRate(kitindex::toWholeHz(session.hostRate))
+                            + " after " + juce::String(timeoutMs / 1000.0, 1) + " s";
+            lock.unlock();
+            processor.sendChangeMessage();
+            return false;
+        }
+
+        sessionCv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 // ============================================================================

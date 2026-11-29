@@ -111,7 +111,7 @@ Pure multichannel voice renderer (FLA-70). Owns:
 3. Render the rest of the block.
 4. `buffer.clear()` — zero the legacy stereo output buffer; callers use `getMultiChannelBuffer()`
 
-MIDI note-off is ignored: drum hits are one-shot (`VoiceManager::releaseNote()` remains for explicit callers). `setNonRealtime(bool)` (an `AudioProcessor` override; `PluginProcessor` passes `isNonRealtime()` each block, `flam-render` passes true) makes rendering wait for streamed data, so a bounce is complete and deterministic. `getStreamUnderrunCount()` counts realtime underruns.
+MIDI note-off is ignored: drum hits are one-shot (`VoiceManager::releaseNote()` remains for explicit callers). `setNonRealtime(bool)` (an `AudioProcessor` override; `PluginProcessor` passes its once-per-block offline verdict, `KitLifecycle::blockRendersOffline()`, rather than the raw host flag (§9); `flam-render` passes true) makes rendering wait for streamed data, so a bounce is complete and deterministic. `getStreamUnderrunCount()` counts realtime underruns.
 
 All post-render processing (EQ, compression, gain, mixing) lives in `Mixer::process()`, called by `PluginProcessor` and `flam-render` after this method returns.
 
@@ -226,7 +226,7 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 - Peak/level meters (`std::atomic<float>` in Mixer channels, `LevelMeter.h:156`, `PeakMeter.h:174`) — written by audio thread, read by UI timer
 - Mixer channel layout (`Mixer::channels`) — rebuilt only by the kit-session worker (or an offline `processBlock`) while no block can run; `Mixer::channelsLock` (`ReadWriteLock`) guards it against UI/state readers, which take the read lock; `Mixer::process()` takes no lock and reads the channel count from an atomic
 - Kit session (current kit, status, reference, pending mixer state) — owned by `KitLifecycle`, guarded by `sessionMutex`; the editor reads it only through `FlamAudioProcessor::getKitSnapshot()`
-- Lock order, outermost first: processor callback lock → `mixerConfigMutex` → `sessionMutex` → `Mixer::channelsLock`. The host wrapper holds the callback lock around every block (standard JUCE); the worker takes it only for the instant `suspendProcessing()` needs to flip its flag. A real-time `processBlock` takes none of the other three; an offline one may, to finish a pending kit load (§9)
+- Lock order, outermost first: processor callback lock → `mixerConfigMutex` → `sessionMutex` → `Mixer::channelsLock`. The host wrapper holds the callback lock around every block (standard JUCE); the worker takes it only for the instant `suspendProcessing()` needs to flip its flag. A real-time `processBlock` takes none of the other three; an offline one may, to finish a pending kit load or wait for the engine's preload rebuild (§9)
 
 **Lock-free FIFO protocol (`AbstractFifo`):**
 
@@ -392,7 +392,7 @@ if (!enabled.load()) return;   // early return; no processing, no allocation
 
 Created by `FlamAudioProcessor::createBusLayout()` before base class initialization:
 - 1 stereo output (`MainOutputChannels`)
-- 16 mono output buses (`Bus1`–`Bus16`, initially disabled)
+- 16 mono output buses (`Bus1`–`Bus16`, enabled at construction; see below)
 
 `CMakeLists.txt` declares `PLUGIN_OUTPUTS 2` for the JUCE plugin manifest. All 17 output buses are enabled statically at construction — see Static 17-bus layout below.
 
@@ -401,6 +401,23 @@ Created by `FlamAudioProcessor::createBusLayout()` before base class initializat
 All 17 buses (1 stereo Main Mix + 16 mono individual channels) are declared **and enabled** at construction time in `createBusLayout()` (FLA-71). This is necessary because JUCE does not reliably support changing bus count after processor construction — hosts such as Logic (AU) and Cubase/Reaper (VST3) query bus layout during plugin load before any kit is selected, and enabling buses dynamically after that point caused observed crashes. Unused buses (kit has fewer than 16 channels) emit silence, which is safe and accepted by all tested hosts.
 
 `configureBusesForChannelCount()` was deleted in FLA-71 as a dead code path.
+
+### `processBlock()` (`Source/Plugin/PluginProcessor.cpp`) ✅
+
+Audio thread, allocation-free for any block the host sends (`tests/PluginRenderTest.cpp` counts heap calls with `tests/AudioThreadAllocations.*`). Per host block:
+
+1. **One render-mode verdict**: `KitLifecycle::blockRendersOffline(numSamples)` (below), called exactly once, since it also measures the host's block cadence. It is what the engine gets (`FlamEngine::setNonRealtime()`), and it alone decides whether the block may wait (step 4). A host flag left set after a bounce therefore never makes a real-time block wait for disk data.
+2. **Clear the whole host buffer.** Channels no bus owns, and buses with no mixer channel, stay silent. Before `prepareToPlay()` (prepared size 0) the block ends here: silent, its notes dropped.
+3. **Mirror the APVTS master parameters** into the mixer (`updateEngineParameters()`). An EQ band is set only when its gain changed, since setting one makes the EQ recompute its coefficients.
+4. **Offline only: wait for the kit** (`KitLifecycle::waitForOfflineRender()`, under **Offline rendering** below).
+5. **Render in sub-blocks** of at most the prepared size. `prepareToPlay()` sizes everything to it (the engine's `internalBuffer`, the mixer's FX buffers, `mixerOutputBuffer` for the full bus layout, the engine's stereo scratch, and the sub-block MIDI buffer). Each sub-block:
+   - gets its own MIDI slice, with offsets relative to it; events before the block go to the first, events past its end to the last;
+   - runs `FlamEngine::processBlock()`, then `Mixer::process()`;
+   - copies the Main Mix and each enabled bus into the host buffer at its offset.
+
+   A block that fits is one sub-block with the host's MIDI as it is. A zero-length block plays its notes and renders nothing. The engine's output does not depend on block size, so one oversized host block renders exactly like the same audio in prepared-size blocks. A slice that would overflow the reserved MIDI buffer (64 KiB, thousands of notes) ends its sub-block at the first event that does not fit, and the next sub-block starts there.
+
+Output channels come from the bus layout (`getChannelIndexInProcessBlockBuffer()`, enabled buses only), checked against the buffer, so a buffer with fewer channels than the layout gets only the channels it has.
 
 ### Parameters and automation (`AudioProcessorValueTreeState`)
 
@@ -449,9 +466,13 @@ The host blob is XML (`copyXmlToBinary`), versioned:
 - *Rate changes.* `prepareToPlay()` passes its rate to `KitLifecycle::setHostSampleRate()`. When the loaded variant has a sibling at the new rate, a *Switch* request reloads the kit there on the worker: same reference while in flight (a save writes the committed variant and the live mixer), and the mixer strips are left as they are when the channels match (no suspend, no lock). A commit whose rate went stale starts the next switch under the same lock, so a waiter never sees the session idle on a stale variant. `FlamAudioProcessor::rescanKitVariants()` (called by the editor after a download of the session's kit) does the same for a newly installed rate.
 - *Editor.* The kit label shows the variant rate ("Kit · 48 kHz"), with a tooltip when only another rate is installed; downloads use the session rate (`RepositoryManager::setPreferredSampleRate()`), and the Browse tab names the installed rates and offers "Get 48 kHz" when the session rate is missing.
 
-**Offline rendering.** When a block renders offline and a kit request is in flight, `processBlock` waits (up to 120 s by default, `KitLifecycle::offlineWaitTimeoutMs`; `setOfflineKitWaitTimeout()` for tests) for the worker's result and applies it inline before rendering, so a bounce started straight after a session load does not start with silence. The wait follows the whole chain, including a variant switch that a commit starts. If it runs out, the block renders without the kit, the status stays Loading, and `KitSnapshot::warning` says the render went ahead without the kit (the editor tints the kit label) until the next load or restore. The bound is generous because a bounce has no deadline and is useless without its kit; it only ends a load that is stuck. In this mode the worker rebuilds the mixer while holding the callback lock instead of suspending, so no offline block is silenced; it only ever *tries* that lock, since an offline block may hold it while waiting for a request only the worker can produce. Real-time processing never waits: it plays whatever is loaded and renders silence only for the few blocks the mixer rebuild is suspended. This covers the kit load only; whether the engine preloads whole samples for an offline render is configured on the engine separately.
+**Offline rendering.** Before an offline block renders, `processBlock` waits for what it needs to play the session's kit (`KitLifecycle::waitForOfflineRender()`). One deadline covers all of it: up to 120 s by default (`KitLifecycle::offlineWaitTimeoutMs`; `setOfflineKitWaitTimeout()` for tests).
+- *A kit request in flight.* The block waits for the worker's result and applies it inline. A bounce started straight after a session load therefore does not start with silence. The wait follows the whole chain, including a variant switch that a commit starts.
+- *The engine's preloads.* A host that bounces at another rate calls `prepareToPlay(newRate)` and renders at once. Meanwhile the engine rebuilds every preload for the new rate on its kit-load thread and starts no note until all of them are published. `FlamEngine::isKitLoaded()` is false for exactly that time: `prepareToPlay()` sets it before returning, and the rebuild clears it only after the new rate is playable. The block polls it, after any kit request (a load replaces the rebuild), so the bounce's first notes sound.
 
-*Which blocks count as offline* (`KitLifecycle::blockRendersOffline()`): the host's `isNonRealtime()` flag, unless the blocks since the host last set it have arrived at real-time pace (1 s of audio taking at least 0.8 s of wall time). AU hosts set the flag through a property that can stay set after a bounce, and a real-time callback must not sit in a long wait. `FlamAudioProcessor::setNonRealtime()` forgets the measurement, so a freshly set flag is trusted. Limits: for the first second after the host sets the flag nothing is measured yet, so a stale flag can still make one block wait for a load started in that window; and an offline render at or below real-time speed is treated as real time for loads that start mid-render (no wait, and the rebuild suspends processing).
+If the wait runs out, the block renders as things are. `KitSnapshot::warning` then says the render went ahead without the kit (the editor tints the kit label) until the next load or restore. After a kit-request timeout the status stays Loading. After a rebuild timeout the warning names the rate. Later blocks do not wait again for the same request, or for the rebuild of the same `prepareToPlay()`. The bound is generous because a bounce has no deadline and is useless without its kit; it only ends a load that is stuck. In this mode the worker rebuilds the mixer while holding the callback lock instead of suspending, so no offline block is silenced; it only ever *tries* that lock, since an offline block may hold it while waiting for a request only the worker can produce. Real-time processing never waits: it plays whatever is ready and renders silence only for the few blocks the mixer rebuild is suspended (and drops notes while the engine rebuilds its preloads at a new rate). Whether the engine preloads whole samples for an offline render is configured on the engine separately.
+
+*Which blocks count as offline* (`KitLifecycle::blockRendersOffline()`, once per host block; the same verdict holds for all of its sub-blocks and is what the engine is given): the host's `isNonRealtime()` flag, unless the blocks since the host last set it have arrived at real-time pace (1 s of audio taking at least 0.8 s of wall time). AU hosts set the flag through a property that can stay set after a bounce, and a real-time callback must not sit in a long wait. `FlamAudioProcessor::setNonRealtime()` forgets the measurement, so a freshly set flag is trusted. Limits: for the first second after the host sets the flag nothing is measured yet, so a stale flag can still make one block wait for a load started in that window; and an offline render at or below real-time speed is treated as real time for loads that start mid-render (no wait, and the rebuild suspends processing).
 
 **`compLookahead` migration note (FLA-73):** The `comp_lookahead` APVTS parameter was removed because `SimpleCompressor::setLookahead()` was a no-op stub with no audible effect. `AudioProcessorValueTreeState` gracefully ignores unknown parameter keys when loading saved state, so pre-FLA-73 plugin presets load without crashing — the lookahead value is simply discarded.
 

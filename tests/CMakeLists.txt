@@ -125,6 +125,8 @@ target_sources(flam-plugin-tests
         MixerStateTest.cpp
         PluginStateTest.cpp
         KitVariantSessionTest.cpp
+        PluginRenderTest.cpp        # block splitting, layouts, offline rate rebuild, render mode
+        AudioThreadAllocations.cpp  # heap-call counter for audio-thread scopes
         ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginProcessor.cpp
         ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginEditor.cpp
         ${CMAKE_SOURCE_DIR}/Source/Plugin/KitSession.cpp
