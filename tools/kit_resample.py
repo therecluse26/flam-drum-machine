@@ -341,6 +341,16 @@ def kit_path(root: Path, rel: str | PurePosixPath) -> Path:
     return root.joinpath(*PurePosixPath(rel).parts)
 
 
+def require_inside(kit_dir: Path, path: Path, what: str) -> Path:
+    """Return `path`, refusing it if it resolves (through a symlink) outside `kit_dir`,
+    so a third-party kit cannot pull an arbitrary local file into a variant or archive."""
+    real = path.resolve()
+    if kit_dir.resolve() not in real.parents:
+        raise KitError(f"{what} {path} resolves outside the kit directory (to {real}); "
+                       "copy the file into the kit instead of linking to it")
+    return path
+
+
 def find_kit_files(kit_dir: Path) -> list[Path]:
     return [c for c in sorted(kit_dir.iterdir())
             if c.is_file() and any(fnmatch.fnmatch(c.name.lower(), p) for p in KIT_FILE_PATTERNS)]
@@ -671,13 +681,13 @@ def make_plan(kit_input: Path, rate: int, out_dir: Path | None, includes: list[s
     samples: dict[str, Path] = {}
     covers: dict[str, Path] = {}
     for kf in kit_files:
-        refs = scan_kit_refs(kf)
+        refs = scan_kit_refs(require_inside(kit_dir, kf, "kit file"))
         for ref in refs["sampleFile"]:
             rel = str(safe_relpath(ref))
-            samples.setdefault(rel, kit_path(kit_dir, rel))
+            samples.setdefault(rel, require_inside(kit_dir, kit_path(kit_dir, rel), "sample"))
         for ref in refs["coverImage"]:
             rel = str(safe_relpath(ref))
-            covers.setdefault(rel, kit_path(kit_dir, rel))
+            covers.setdefault(rel, require_inside(kit_dir, kit_path(kit_dir, rel), "coverImage"))
     if not samples:
         raise KitError("the kit file(s) reference no samples")
     missing = [rel for rel, p in samples.items() if not p.is_file()]
@@ -721,9 +731,10 @@ def make_plan(kit_input: Path, rate: int, out_dir: Path | None, includes: list[s
             warnings.append(f"--include {pattern!r} matched nothing")
         for p in hits:
             if p.is_file():
-                extras.append((p, out_dir / p.relative_to(kit_dir)))
+                extras.append((require_inside(kit_dir, p, "--include file"), out_dir / p.relative_to(kit_dir)))
     kit_file_set = {kf.resolve() for kf in kit_files}
-    docs = [d for d in find_doc_files(kit_dir) if d.resolve() not in kit_file_set]
+    docs = [require_inside(kit_dir, d, "doc file") for d in find_doc_files(kit_dir)
+            if d.resolve() not in kit_file_set]
     return Plan(kit_dir, out_dir, rate, kit_files, read_kit_name(kit_files[0]), docs, extras,
                 jobs, source_rates, engine, args, float_grid_bits), warnings
 

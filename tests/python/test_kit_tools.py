@@ -145,6 +145,13 @@ def make_kit(root: Path, fmt: str = "float32", channels: int = 13, rate: int = 4
     return kit
 
 
+def symlink_or_skip(test: unittest.TestCase, link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError as e:   # e.g. Windows without symlink privilege
+        test.skipTest(f"cannot create symlinks here: {e}")
+
+
 def run(script: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-I", str(script), *map(str, args)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -390,6 +397,22 @@ class ConvertTests(unittest.TestCase):
                 "--allow-derived-source")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_refuses_files_that_link_outside_the_kit(self):
+        kit = make_kit(self.tmp, channels=1)
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        for rel in ("Snare/snare.wav", "README.md"):
+            with self.subTest(rel=rel):
+                link = kit / rel
+                target = outside / link.name
+                link.rename(target)
+                symlink_or_skip(self, link, target)
+                r = self.convert(kit)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("resolves outside the kit directory", r.stderr)
+                link.unlink()
+                target.rename(link)
+
     def test_missing_sample_and_bad_output_dir_fail(self):
         kit = make_kit(self.tmp, channels=1)
         (kit / "Snare/snare.wav").unlink()
@@ -523,6 +546,34 @@ class PackageTests(unittest.TestCase):
         r = self.package("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.tmp / "dist").exists())
+
+    def test_refuses_files_that_link_outside_the_kit(self):
+        secret = self.tmp / "secret.txt"
+        secret.write_text("not part of the kit\n")
+        outside_wav = self.tmp / "outside.wav"
+        shutil.copyfile(self.variant / "Kick/kick_soft.wav", outside_wav)
+        for rel, target in (("LICENSE.txt", secret), ("Kick/kick_soft.wav", outside_wav)):
+            with self.subTest(rel=rel):
+                link = self.variant / rel
+                saved = link.read_bytes()
+                link.unlink()
+                symlink_or_skip(self, link, target)
+                r = self.package()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("resolves outside the kit directory", r.stderr)
+                self.assertFalse((self.tmp / "dist/TestKit-1.0-48k-lite.zip").exists())
+                link.unlink()
+                link.write_bytes(saved)
+
+    def test_links_inside_the_kit_are_followed(self):
+        lic = self.variant / "LICENSE.txt"
+        (self.variant / "docs").mkdir()
+        lic.rename(self.variant / "docs/LICENSE-shared.txt")
+        symlink_or_skip(self, lic, Path("docs/LICENSE-shared.txt"))
+        r = self.package()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with zipfile.ZipFile(self.tmp / "dist/TestKit-1.0-48k-lite.zip") as zf:
+            self.assertEqual(zf.read("TestKit-48k/LICENSE.txt").decode(), "CC-BY 4.0\n")
 
 
 if __name__ == "__main__":

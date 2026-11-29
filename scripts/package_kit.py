@@ -87,6 +87,8 @@ def collect(kit_dir: Path, kit_file: Path, folder: str, includes: list[str],
         arc = f"{folder}/{rel}"
         if arc in entries:
             return
+        if isinstance(src, Path):   # zipfile follows symlinks; only the kit's own files may go in
+            kr.require_inside(kit_dir, src, "file")
         entries[arc] = src
 
     add("flamkit.yaml", kit_file)
@@ -97,10 +99,10 @@ def collect(kit_dir: Path, kit_file: Path, folder: str, includes: list[str],
         src = kr.kit_path(kit_dir, rel)
         if not src.is_file():
             raise PackError(f"{kit_file.name} references a missing sample: {rel}")
+        add(rel, src)
         if rel.lower().endswith((".wav", ".wave")):
             rates.add(kr.read_wav_info(src).rate)
         samples.append(rel)
-        add(rel, src)
     for ref in refs["coverImage"]:
         rel = str(kr.safe_relpath(ref))
         src = kr.kit_path(kit_dir, rel)
