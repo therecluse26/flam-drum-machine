@@ -291,7 +291,7 @@ juce::int64 SampleVoice::availableEnd(juce::int64 frameEnd, const RenderContext&
     if (!streaming)
         return preloadFrames;
 
-    const auto available = context.nonRealtime ? streamer->waitForFrames(streamSlot, frameEnd)
+    const auto available = context.nonRealtime ? streamer->waitForFrames(streamSlot, frameEnd, context.deadlineMs)
                                                : streamer->getAvailableEnd(streamSlot);
     if (available < frameEnd)
         streamer->reportUnderrun();   // the gap plays as silence; the tail stays in time

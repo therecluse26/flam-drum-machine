@@ -10,7 +10,11 @@
 //   - the audio path makes no heap calls,
 //   - kits at another rate than the host's: preloads converted at load, tails on the disk
 //     workers; the preload/tail seam, length and ending, block-size invariance, a rate
-//     change, the converted-sample cache, and matched rates untouched.
+//     change, the converted-sample cache, and matched rates untouched,
+//   - the kit lifecycle under load: kit and cache retirement (stress, for the
+//     sanitizers), readiness, the non-realtime kit wait and disk deadline, pad hits during
+//     a bounce, the bound on open files, retried files, the tail tier latch and idle
+//     workers backing off; real-time rendering never blocks or opens a file.
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -22,12 +26,19 @@
 #include "Core/VoiceManager.h"
 #include "Core/SampleStreamingManager.h"
 #include "Core/SampleRateConverter.h"
+#include "Core/ConvertedSampleCache.h"
+#include "Core/RealtimeProbe.h"
 #include "Formats/FlamKitLoader.h"
 #include "AudioThreadAllocations.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -344,6 +355,15 @@ void requireNoAudioThreadHeapCalls(const Render& r)
     REQUIRE(r.heapCalls == 0);
 }
 
+/** First frame in [from, to) where channel `ch` of a and b differ, or -1. */
+int firstMismatch(const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b, int ch, int from, int to)
+{
+    for (int i = from; i < to; ++i)
+        if (a.getSample(ch, i) != b.getSample(ch, i))
+            return i;
+    return -1;
+}
+
 int firstNonZero(const juce::AudioBuffer<float>& audio, int channel)
 {
     for (int i = 0; i < audio.getNumSamples(); ++i)
@@ -406,7 +426,7 @@ void requireLateDataIsSilence(const Render& r, const juce::AudioBuffer<float>& e
  * disk workers. The render loop's own wake-up lateness measures that starvation: an attempt
  * that woke more than CONTENDED_MS late is "contended". Up to three attempts; the first
  * uncontended one must play every frame exactly. If all three are contended (a saturated
- * CI box), only the invariants are checked, with a warning.
+ * CI box), the test is reported as skipped, not passed: it proved nothing about keeping up.
  */
 constexpr double CONTENDED_MS = 10.0;   // a tenth of the 100 ms preload a new stream has to fill
 
@@ -432,7 +452,8 @@ void requirePacedRenderKeepsUp(const std::function<Render()>& renderPaced,
         WARN("paced attempt " << attempt << " was contended (woke " << r.maxWakeLatenessMs
                               << " ms late, " << r.underruns << " underruns)");
     }
-    WARN("every paced attempt was contended: checked invariants only");
+    SKIP("every paced attempt woke more than " << CONTENDED_MS
+         << " ms late (machine contended): only the late-data invariants were checked");
 }
 
 /** Target frames [0, H) of the whole sample converted in one call, frames outside the file
@@ -587,19 +608,74 @@ TEST_CASE("Realtime underruns play silence but keep the rest of the hit time-ali
 {
     LongSampleKit fixture;
     const juce::int64 at = 100, total = at + LONG_FRAMES + 1024;
+    const auto expected = fixture.expected(at, total);
+    const juce::int64 preloadEnd = at + flam::SampleStreamingManager::getPreloadSamples(HOST_RATE);
 
-    // Unpaced: the render loop runs far faster than real time, so the disk usually falls
-    // behind. Whatever arrives late must be silence, never shifted later.
-    const auto r = render(fixture.kit, { { at, 36 } }, total, 64, /*nonRealtime*/ false);
-    requireLateDataIsSilence(r, fixture.expected(at, total));
-    requireNoAudioThreadHeapCalls(r);
+    RenderOptions options;
+    options.blockSize = 64;
+    options.nonRealtime = false;
+    Rig rig(options);
+    rig.load(fixture.kit);
+
+    // The disk workers start nothing, so the stream can't fill: past its preload the hit
+    // underruns for certain.
+    rig.streamer().setWorkersPaused(true);
+    const juce::int64 stalledEnd = preloadEnd + 8192;
+    const auto stalled = rig.play({ { at, 36 } }, stalledEnd);
+    const auto underrunsWhileStalled = rig.engine.getStreamUnderrunCount();
+
+    // Resume, and let the workers fill the ring ahead of the voice: the next 8192 frames
+    // are then in RAM, however fast the loop renders.
+    rig.streamer().setWorkersPaused(false);
+    auto streamedEnd = [&]
+    {
+        juce::int64 end = 0;
+        for (int slot = 0; slot < flam::VoiceManager::TOTAL_VOICE_SLOTS; ++slot)
+            end = juce::jmax(end, rig.streamer().getAvailableEnd(slot));
+        return end;   // in the sample's frames
+    };
+    REQUIRE(waitFor([&] { return streamedEnd() >= stalledEnd - at + 8192; }));
+    const auto resumed = rig.play({}, 8192);
+    const auto underrunsAfterResume = rig.engine.getStreamUnderrunCount();
+    // The rest non-realtime, so it is complete: the hit must still be in step.
+    rig.engine.setNonRealtime(true);
+    const auto rest = rig.play({}, total - stalledEnd - 8192);
+
+    juce::AudioBuffer<float> got(MIC_CHANNELS, static_cast<int>(total));
+    for (int ch = 0; ch < MIC_CHANNELS; ++ch)
+    {
+        got.copyFrom(ch, 0, stalled, ch, 0, static_cast<int>(stalledEnd));
+        got.copyFrom(ch, static_cast<int>(stalledEnd), resumed, ch, 0, 8192);
+        got.copyFrom(ch, static_cast<int>(stalledEnd + 8192), rest, ch, 0, rest.getNumSamples());
+    }
+
+    INFO("underruns while stalled: " << underrunsWhileStalled);
+    REQUIRE(underrunsWhileStalled > 0);
+    REQUIRE(underrunsAfterResume == underrunsWhileStalled);   // the resumed stretch was in RAM
+    REQUIRE(rig.engine.getStreamUnderrunCount() == underrunsWhileStalled);
+    const auto silenceStart = static_cast<int>(preloadEnd), silenceFrames = static_cast<int>(stalledEnd - preloadEnd);
+    for (int ch = 0; ch < MIC_CHANNELS; ++ch)
+    {
+        INFO("channel " << ch);
+        // The preload plays; the stalled stretch after it is silence, though the sample isn't.
+        REQUIRE(firstMismatch(got, expected, ch, 0, silenceStart) == -1);
+        REQUIRE(got.getMagnitude(ch, silenceStart, silenceFrames) == 0.0f);
+        REQUIRE(expected.getMagnitude(ch, silenceStart, silenceFrames) > 0.0f);
+        // After the stall the hit carries on where it would have been, to its last frame:
+        // not shifted later by the frames it missed.
+        REQUIRE(firstMismatch(got, expected, ch, silenceStart + silenceFrames, static_cast<int>(total)) == -1);
+    }
+    if (flamtest::allocationCountingAvailable())
+        REQUIRE(rig.heapCalls == 0);
 }
 
 TEST_CASE("Heap-call counter sees allocations made inside an audio-thread scope", "[alloc]")
 {
+    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));   // glibc or sanitizer hooks
+
     if (!flamtest::allocationCountingAvailable())
     {
-        WARN("heap-call counting is unavailable in this build (sanitizer); skipped");
+        WARN("heap-call counting is unavailable on this platform; skipped");
         return;
     }
 
@@ -607,19 +683,53 @@ TEST_CASE("Heap-call counter sees allocations made inside an audio-thread scope"
     // may drop a new-expression whose result is unused).
     void* (*volatile allocate)(size_t) = std::malloc;
     void (*volatile release)(void*) = std::free;
+   #if ! JUCE_WINDOWS
+    void* (*volatile allocateAligned)(size_t, size_t) = std::aligned_alloc;
+    int (*volatile allocatePosix)(void**, size_t, size_t) = posix_memalign;
+   #endif
     void* (*volatile allocateNew)(std::size_t) = ::operator new;
     void (*volatile releaseNew)(void*) = ::operator delete;
+    void* (*volatile allocateNewArray)(std::size_t) = ::operator new[];
+    void (*volatile releaseNewArray)(void*) = ::operator delete[];
+    void* (*volatile allocateNewAligned)(std::size_t, std::align_val_t) = ::operator new;
+    void (*volatile releaseNewAligned)(void*, std::align_val_t) = ::operator delete;
 
     const auto before = flamtest::audioThreadHeapCalls();
     release(allocate(64));
     REQUIRE(flamtest::audioThreadHeapCalls() == before);   // not counted outside a scope
 
+    auto counted = [](const std::function<void()>& calls)
     {
-        const flamtest::AudioThreadScope audioThread;
-        release(allocate(64));
-        releaseNew(allocateNew(32));   // operator new and delete go through malloc and free
-    }
-    REQUIRE(flamtest::audioThreadHeapCalls() - before >= 4);
+        const auto start = flamtest::audioThreadHeapCalls();
+        {
+            const flamtest::AudioThreadScope audioThread;
+            calls();
+        }
+        return flamtest::audioThreadHeapCalls() - start;
+    };
+
+    CHECK(counted([&] { release(allocate(64)); }) >= 2);
+   #if ! JUCE_WINDOWS
+    // TSan's runtime runs no allocation hook for these two (their free it does see).
+    int alignedCalls = 2;
+   #if defined(__SANITIZE_THREAD__)
+    alignedCalls = 1;
+   #elif defined(__has_feature)
+    #if __has_feature(thread_sanitizer)
+    alignedCalls = 1;
+    #endif
+   #endif
+    CHECK(counted([&] { release(allocateAligned(64, 256)); }) >= alignedCalls);   // alignment, size
+    CHECK(counted([&]
+    {
+        void* p = nullptr;
+        if (allocatePosix(&p, 128, 256) == 0)
+            release(p);
+    }) >= alignedCalls);
+   #endif
+    CHECK(counted([&] { releaseNew(allocateNew(32)); }) >= 2);
+    CHECK(counted([&] { releaseNewArray(allocateNewArray(32)); }) >= 2);
+    CHECK(counted([&] { releaseNewAligned(allocateNewAligned(32, std::align_val_t{ 128 }), std::align_val_t{ 128 }); }) >= 2);
 }
 
 TEST_CASE("Stream pool is sized from the kit: one ring per voice slot", "[streaming]")
@@ -1077,18 +1187,46 @@ TEST_CASE("Changing the host rate rebuilds the preloads: right pitch, nothing st
     rig.load(kit);
     REQUIRE(maxDifference(rig.play(events, totalAt(44100.0)), fresh44) == 0.0f);
 
-    // To 48 kHz. A note during the rebuild is dropped, or, once every preload is at the
-    // new rate, plays correctly: never at the old preloads' pitch.
+    // To 48 kHz, and render straight away, as a bounce at a new rate does: the first block
+    // waits for the rebuild (holding no lock), so both hits play, from the new preloads.
+    const auto waitsBefore = flam::rtprobe::blockingWaits.load();
     rig.prepare(48000.0);
-    const auto duringRebuild = rig.play(events, totalAt(48000.0));
-    const bool silent = duringRebuild.getMagnitude(0, duringRebuild.getNumSamples()) == 0.0f;
-    INFO("note during the rebuild was " << (silent ? "dropped" : "played"));
-    REQUIRE((silent || maxDifference(duringRebuild, fresh48) == 0.0f));
-    rig.engine.waitForKitLoaded();
+    const bool rebuilding = !rig.engine.isKitLoaded();
+    REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
+    REQUIRE(rig.engine.getKitWaitTimeoutCount() == 0);
+    if (rebuilding)
+        REQUIRE(flam::rtprobe::blockingWaits.load() > waitsBefore);   // it did wait
+    else
+        WARN("the rebuild finished before the first block: the wait wasn't exercised this run");
     REQUIRE(rig.engine.getVoiceManager()->getPreloadRate() == 48000.0);
     REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
 
-    // Cache the converted piece at 48 kHz, and play it from the cache.
+    // Real time, a note during a rebuild is dropped (nothing waits, nothing plays at the
+    // old pitch), or, if the rebuild has finished, plays in step: every frame is the fresh
+    // engine's or silence (a dropped note, or data the disk delivered late).
+    rig.engine.setNonRealtime(false);
+    rig.streamer().setTailQuality(TailQuality::best);   // the tier fresh48's tail used
+    rig.prepare(44100.0);
+    rig.prepare(48000.0);
+    const auto realtimeWaits = flam::rtprobe::blockingWaits.load();
+    const auto duringRebuild = rig.play(events, totalAt(48000.0));
+    REQUIRE(flam::rtprobe::blockingWaits.load() == realtimeWaits);
+    long long misplaced = 0;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < duringRebuild.getNumSamples(); ++i)
+        {
+            const float got = duringRebuild.getSample(ch, i);
+            if (got != 0.0f && got != fresh48.getSample(ch, i))
+                ++misplaced;
+        }
+    REQUIRE(misplaced == 0);
+    rig.engine.waitForKitLoaded();
+    rig.engine.setNonRealtime(true);
+    rig.streamer().setTailQuality(TailQuality::automatic);
+
+    // Cache the converted piece at 48 kHz (the rate change emptied the cache; two hits
+    // make a candidate), and play it from the cache.
+    REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
     REQUIRE(maxDifference(rig.play(events, totalAt(48000.0)), fresh48) == 0.0f);
     REQUIRE(waitFor([&] { return rig.cache().fills >= 1; }));
     const auto hitsBefore = rig.cache().hits;
@@ -1251,6 +1389,777 @@ TEST_CASE("The cache stays within budget, and evicting an entry a voice plays is
 
     if (flamtest::allocationCountingAvailable())
         REQUIRE(rig.heapCalls == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Kit lifecycle under load, readiness, bounded waits, files
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double msSince(Clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+/** The render-path probe counters (Source/Core/RealtimeProbe.h) since construction. */
+struct Probes
+{
+    uint64_t waits = flam::rtprobe::blockingWaits.load();
+    uint64_t opens = flam::rtprobe::fileOpens.load();
+
+    uint64_t waitsSince() const { return flam::rtprobe::blockingWaits.load() - waits; }
+    uint64_t opensSince() const { return flam::rtprobe::fileOpens.load() - opens; }
+};
+
+/** `count` stereo pieces on notes firstNote.., each its own file of `frames` frames at
+ *  `rate`, sounding fn(piece, channel, frame). */
+struct PiecesKit
+{
+    TempDir temp;
+    juce::File kit;
+    std::vector<juce::File> files;
+    std::vector<juce::AudioBuffer<float>> sources;
+
+    PiecesKit(int count, int firstNote, int frames, double rate, int maxPolyphony,
+              const std::function<float(int, int, juce::int64)>& fn)
+    {
+        std::vector<PieceSpec> specs;
+        for (int p = 0; p < count; ++p)
+        {
+            const juce::String name = "samples/p" + juce::String(p) + ".wav";
+            const auto file = temp.dir.getChildFile(name);
+            writeWav(file, 2, frames, rate, [&fn, p](int ch, juce::int64 i) { return fn(p, ch, i); });
+            files.push_back(file);
+            sources.push_back(readWav(file));
+            specs.push_back({ name, firstNote + p });
+        }
+        kit = writeKit(temp.dir, specs, maxPolyphony, 2);
+    }
+};
+
+/** Open file descriptors of this process (Linux), or -1. */
+int countOpenFds()
+{
+   #if JUCE_LINUX
+    int n = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc/self/fd", ec), end; !ec && it != end; it.increment(ec))
+        ++n;
+    return ec ? -1 : n;
+   #else
+    return -1;
+   #endif
+}
+
+} // namespace
+
+TEST_CASE("Cache: a fill published after unpublishAll() is dropped, and reset() unlists everything", "[cache]")
+{
+    // Driven directly, one step at a time, as the threads interleave: the consumer side
+    // under the lock, the maintenance side (worker 0) without it.
+    juce::SpinLock lock;
+    flam::ConvertedSampleCache cache(lock);
+    flam::SampleLayer layer;
+    auto hit = [&]
+    {
+        const juce::SpinLock::ScopedLockType consumer(lock);
+        return cache.acquire(layer, 44100.0, 1000, 2);
+    };
+
+    REQUIRE(hit() == nullptr);
+    REQUIRE(hit() == nullptr);   // two hits: a candidate
+    cache.maintain();
+    auto* entry = cache.nextFill();
+    REQUIRE(entry != nullptr);
+    entry->filled = 1000;
+
+    SECTION("the kit changes between the fill and its publish (the reviewer's sequence)")
+    {
+        {
+            const juce::SpinLock::ScopedLockType consumer(lock);
+            cache.unpublishAll();          // loadKit, under voiceLock
+        }
+        REQUIRE(cache.publish(entry));     // worker 0, same pass: dropped, not listed
+        REQUIRE(cache.getStats().entries == 0);
+        cache.reset();                     // retiring the old kit frees every entry
+        REQUIRE(hit() == nullptr);         // nothing freed can be found
+        REQUIRE(cache.getStats().bytes == 0);
+    }
+
+    SECTION("reset() of a cache with a published entry unlists it before freeing it")
+    {
+        REQUIRE(cache.publish(entry));
+        REQUIRE(cache.getStats().entries == 1);
+        const auto* found = hit();
+        REQUIRE(found == entry);
+        {
+            const juce::SpinLock::ScopedLockType consumer(lock);
+            cache.release(found);
+        }
+        cache.reset();
+        REQUIRE(hit() == nullptr);
+        REQUIRE(cache.getStats().entries == 0);
+        REQUIRE(cache.getStats().bytes == 0);
+    }
+}
+
+TEST_CASE("Kit loads, clears and rate changes while notes play and the cache fills", "[streaming][stress]")
+{
+    // For the sanitizers (ASan: nothing freed is read; TSan: no data race) and for
+    // deadlocks. A kit thread loads and clears the kit, a pad thread triggers notes, and
+    // the render thread changes rate between blocks and alternates real-time and
+    // non-realtime blocks, all at once, while the cache admits, fills, publishes and is
+    // retired. (Eviction under load is the budget test's job: every change here empties
+    // the cache before it is full.)
+    CacheKit fixture;
+    auto options = CacheKit::options(4 * CacheKit::ENTRY_BYTES);
+    options.blockSize = 256;
+    Rig rig(options);
+    rig.engine.setNonRealtimeKitWaitMs(50);
+    rig.load(fixture.kit);
+    const auto statsBefore = rig.cache();
+
+    std::atomic<bool> stop{ false }, quiet{ false };
+    std::atomic<int> loads{ 0 }, clears{ 0 }, quietSpells{ 0 };
+    std::atomic<double> hostRate{ CacheKit::HOST };
+    std::thread kitThread([&]
+    {
+        juce::Random random(3);
+        for (int i = 0; !stop.load(); ++i)
+        {
+            // At the kit's own rate (44.1 kHz) nothing converts, so there is nothing to wait for.
+            const bool settle = i % 4 == 3 && hostRate.load() != 44100.0;
+            if (!settle && random.nextInt(5) == 0)
+            {
+                rig.engine.clearKit();
+                ++clears;
+            }
+            else
+            {
+                rig.engine.loadKit(fixture.kit);
+                ++loads;
+            }
+            if (settle)
+            {
+                // Quiet (no load, clear, rate change or pad hit, and one hit round) until the
+                // cache fills and publishes, however slow the sanitizer makes loading and
+                // converting; the next change then retires what it holds.
+                const auto fills = rig.cache().fills;
+                const auto since = Clock::now();
+                ++quietSpells;
+                quiet.store(true);
+                while (!stop.load() && rig.cache().fills == fills && msSince(since) < 4000.0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                quiet.store(false);
+            }
+            else
+            {
+                // Mid-load, mid-fill: a few milliseconds.
+                std::this_thread::sleep_for(std::chrono::milliseconds(2 + random.nextInt(10)));
+            }
+        }
+    });
+    std::thread padThread([&]
+    {
+        juce::Random random(5);
+        while (!stop.load())
+        {
+            // Not while quiet: worker 0 converts for the cache only when no ring needs data.
+            if (!quiet.load())
+                rig.engine.triggerNote(random.nextBool() ? 36 : 38 + random.nextInt(4), 1.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1 + random.nextInt(40)));
+        }
+    });
+
+    const double rates[] { 48000.0, 32000.0, 48000.0, 44100.0 };
+    const std::vector<Event> hits { { 0, 36 }, { 16, 36 }, { 32, 38 }, { 64, 39 }, { 96, 40 }, { 128, 41 } };
+    const auto start = Clock::now();
+    auto lastPrepare = start;
+    int rounds = 0, prepares = 0, hitSpell = -1;
+    auto fillsSoFar = [&] { return rig.cache().fills - statsBefore.fills; };
+    while ((prepares < 8 || fillsSoFar() < 3 || msSince(start) < 2000.0) && msSince(start) < 40000.0)
+    {
+        if (msSince(lastPrepare) >= 300.0 && !quiet.load())   // a rate change now and then, mid-hit
+        {
+            hostRate.store(rates[prepares % 4]);
+            rig.prepare(rates[prepares++ % 4]);
+            lastPrepare = Clock::now();
+        }
+        // Hits every 16th round; their 1 s rings end within the 16, and the pause after
+        // leaves the workers without a ring to fill, which is when worker 0 converts for
+        // the cache. While quiet, one hit round once the kit is ready (note 36 sounds twice:
+        // a candidate), then none, so worker 0 has the time to convert it however slowly.
+        bool hitRound = rounds % 16 == 0;
+        if (quiet.load())
+        {
+            const int spell = quietSpells.load();
+            hitRound = hitRound && hitSpell != spell && rig.engine.isKitLoaded();
+            if (hitRound)
+                hitSpell = spell;
+        }
+        rig.engine.setNonRealtime(rounds % 2 == 0);
+        rig.play(hitRound ? hits : std::vector<Event>{}, 4096);
+        if (rounds % 16 == 15)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ++rounds;
+    }
+    stop.store(true);
+    kitThread.join();
+    padThread.join();
+
+    const auto during = rig.cache();
+    INFO(rounds << " render rounds, " << prepares << " rate changes, " << loads.load() << " loads, "
+                << clears.load() << " clears; cache: "
+                << during.fills - statsBefore.fills << " fills, " << during.evictions - statsBefore.evictions
+                << " evictions, " << during.hits - statsBefore.hits << " hits; "
+                << rig.engine.getKitWaitTimeoutCount() << " kit-wait timeouts, "
+                << rig.engine.getDroppedControlCount() << " pad hits dropped");
+    REQUIRE(prepares >= 8);
+    REQUIRE(during.fills > statsBefore.fills);   // the cache did fill between the changes
+
+    // Settled, the kit plays exactly: from the converted preload, then from the cache.
+    rig.prepare(48000.0);
+    rig.load(fixture.kit);
+    rig.engine.setNonRealtime(true);
+    const juce::int64 total = CacheKit::HOST_FRAMES + 1024;
+    const auto expected = expectedHit(fixture.convertedA, 0, total, CacheKit::HOST);
+    REQUIRE(maxDifference(rig.play({ { 0, 36 } }, total), expected) == 0.0f);
+    const auto fills = rig.cache().fills;
+    rig.play({ { 0, 36 } }, total);
+    REQUIRE(waitFor([&] { return rig.cache().fills > fills; }));
+    const auto cacheHits = rig.cache().hits;
+    REQUIRE(maxDifference(rig.play({ { 0, 36 } }, total), expected) == 0.0f);
+    REQUIRE(rig.cache().hits == cacheHits + 1);
+}
+
+TEST_CASE("isKitLoaded() never reads true while a load or rate rebuild is pending", "[streaming][rate][kit]")
+{
+    CacheKit fixture;   // 44.1 kHz files: every rate below converts, so each change rebuilds
+    Rig rig(CacheKit::options());
+    rig.load(fixture.kit);
+    const auto* vm = rig.engine.getVoiceManager();
+
+    // The ready generation grows once per load and per rebuild; a same-rate prepareToPlay
+    // asks for nothing.
+    auto generation = rig.engine.getKitReadyGeneration();
+    rig.engine.loadKit(fixture.kit);
+    rig.engine.waitForKitLoaded();
+    REQUIRE(rig.engine.getKitReadyGeneration() == generation + 1);
+    generation = rig.engine.getKitReadyGeneration();
+    rig.prepare(32000.0);
+    rig.engine.waitForKitLoaded();
+    REQUIRE(rig.engine.getKitReadyGeneration() == generation + 1);
+    REQUIRE(vm->getPreloadRate() == 32000.0);
+    rig.prepare(32000.0);
+    REQUIRE(rig.engine.isKitLoaded());
+    REQUIRE(rig.engine.getKitReadyGeneration() == generation + 1);
+
+    // The preload rate is 0 only while a load or rebuild is pending (no clearKit here),
+    // and the generation grows when the last pending request ends. So isKitLoaded() read
+    // true between two zero preload rates of one generation means it was true while a
+    // request was pending.
+    std::atomic<bool> stop{ false };
+    std::atomic<long long> samples{ 0 }, pendingSeen{ 0 }, violations{ 0 };
+    std::thread watcher([&]
+    {
+        while (!stop.load(std::memory_order_relaxed))
+        {
+            const auto g1 = vm->getKitReadyGeneration();
+            const auto r1 = vm->getPreloadRate();
+            const bool loaded = vm->isKitLoaded();
+            const auto r2 = vm->getPreloadRate();
+            const auto g2 = vm->getKitReadyGeneration();
+            ++samples;
+            if (r1 == 0.0 && r2 == 0.0 && g1 == g2)
+            {
+                ++pendingSeen;
+                if (loaded)
+                    ++violations;
+            }
+        }
+    });
+    for (int i = 0; i < 40; ++i)
+    {
+        if (i % 5 == 4)
+            rig.engine.loadKit(fixture.kit);
+        else
+            rig.prepare(i % 2 == 0 ? 48000.0 : 32000.0);
+        if (i % 3 == 2)
+            juce::Thread::sleep(2);   // let some rebuilds finish, cancel others
+    }
+    rig.engine.waitForKitLoaded();
+    stop.store(true);
+    watcher.join();
+
+    INFO(samples.load() << " samples, " << pendingSeen.load() << " while a request was pending");
+    REQUIRE(violations.load() == 0);
+    REQUIRE(pendingSeen.load() > 0);
+    REQUIRE(vm->getPreloadRate() == rig.options.hostRate);
+}
+
+TEST_CASE("A non-realtime block waits for a kit load in progress, once per request, never in real time", "[streaming][kit]")
+{
+    LongSampleKit fixture;
+    const juce::int64 total = LONG_FRAMES + 1024;
+    const auto expected = fixture.expected(0, total);
+    Rig rig(RenderOptions{});
+    REQUIRE(rig.engine.getNonRealtimeKitWaitMs() == flam::VoiceManager::KIT_WAIT_TIMEOUT_MS);
+
+    SECTION("loadKit, then render at once (the CLI does): the first note plays")
+    {
+        rig.engine.loadKit(fixture.kit);   // no waitForKitLoaded()
+        REQUIRE(maxDifference(rig.play({ { 0, 36 } }, total), expected) == 0.0f);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 0);
+    }
+
+    SECTION("a request that ends while the block waits")
+    {
+        rig.load(fixture.kit);
+        auto request = rig.engine.getVoiceManager()->beginKitRequest();
+        REQUIRE_FALSE(rig.engine.isKitLoaded());
+        std::thread finisher([&request]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            request.end();
+        });
+        const Probes probes;
+        const auto start = Clock::now();
+        const auto audio = rig.play({ { 0, 36 } }, total);
+        const double elapsed = msSince(start);
+        finisher.join();
+
+        REQUIRE(elapsed >= 90.0);
+        REQUIRE(probes.waitsSince() >= 1);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 0);
+        REQUIRE(maxDifference(audio, expected) == 0.0f);
+    }
+
+    SECTION("a request that never ends: one timeout, then no waiting until the next request")
+    {
+        rig.load(fixture.kit);
+        rig.engine.setNonRealtimeKitWaitMs(50);
+        auto* vm = rig.engine.getVoiceManager();
+        auto first = vm->beginKitRequest();
+
+        auto start = Clock::now();
+        rig.play({}, 512);
+        REQUIRE(msSince(start) >= 45.0);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 1);
+
+        const Probes afterGiveUp;
+        rig.play({}, 16 * 512);
+        REQUIRE(afterGiveUp.waitsSince() == 0);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 1);
+
+        auto second = vm->beginKitRequest();   // a new load: worth waiting for again
+        start = Clock::now();
+        rig.play({}, 512);
+        REQUIRE(msSince(start) >= 45.0);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 2);
+
+        first.end();
+        second.end();
+        REQUIRE(rig.engine.isKitLoaded());
+        REQUIRE(maxDifference(rig.play({ { 0, 36 } }, total), expected) == 0.0f);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 2);
+    }
+
+    SECTION("0 disables the wait (the plugin waits itself)")
+    {
+        rig.load(fixture.kit);
+        rig.engine.setNonRealtimeKitWaitMs(0);
+        REQUIRE(rig.engine.getNonRealtimeKitWaitMs() == 0);
+        auto request = rig.engine.getVoiceManager()->beginKitRequest();
+        const Probes probes;
+        rig.play({}, 4096);
+        REQUIRE(probes.waitsSince() == 0);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 0);
+    }
+
+    SECTION("real time never waits for a kit")
+    {
+        rig.load(fixture.kit);
+        rig.engine.setNonRealtime(false);
+        auto request = rig.engine.getVoiceManager()->beginKitRequest();
+        const Probes probes;
+        rig.play({ { 0, 36 } }, total);
+        REQUIRE(probes.waitsSince() == 0);
+        REQUIRE(probes.opensSince() == 0);
+        REQUIRE(rig.engine.getKitWaitTimeoutCount() == 0);
+    }
+}
+
+TEST_CASE("Probe: real-time rendering never blocks or opens a file", "[streaming][realtime][probe]")
+{
+    // The probe itself: counted only on a thread inside a render scope.
+    {
+        const Probes probes;
+        FLAM_RT_BLOCKING_WAIT();
+        FLAM_RT_FILE_OPEN();
+        REQUIRE(probes.waitsSince() == 0);
+        REQUIRE(probes.opensSince() == 0);
+        {
+            FLAM_RT_RENDER_SCOPE();
+            FLAM_RT_BLOCKING_WAIT();
+            FLAM_RT_FILE_OPEN();
+        }
+        REQUIRE(probes.waitsSince() == 1);
+        REQUIRE(probes.opensSince() == 1);
+    }
+
+    SECTION("matched rate: streaming, with the disk keeping up and stalled")
+    {
+        LongSampleKit fixture;
+        RenderOptions options;
+        options.blockSize = 64;
+        options.nonRealtime = false;
+        Rig rig(options);
+        rig.load(fixture.kit);
+
+        const Probes probes;
+        rig.play({ { 100, 36 } }, LONG_FRAMES + 1024);
+        rig.streamer().setWorkersPaused(true);
+        rig.play({ { 100, 36 } }, LONG_FRAMES + 1024);   // certain underruns
+        rig.streamer().setWorkersPaused(false);
+        REQUIRE(rig.engine.getStreamUnderrunCount() > 0);
+        REQUIRE(probes.waitsSince() == 0);
+        REQUIRE(probes.opensSince() == 0);
+    }
+
+    SECTION("converted: streamed, then from the cache")
+    {
+        CacheKit fixture;
+        auto options = CacheKit::options();
+        options.nonRealtime = false;
+        Rig rig(options);
+        rig.load(fixture.kit);
+
+        const Probes probes;
+        const juce::int64 total = CacheKit::HOST_FRAMES + 1024;
+        rig.play({ { 0, 36 } }, total);
+        rig.play({ { 0, 36 } }, total);
+        REQUIRE(waitFor([&] { return rig.cache().fills >= 1; }));
+        const auto hits = rig.cache().hits;
+        rig.play({ { 0, 36 } }, total);
+        REQUIRE(rig.cache().hits == hits + 1);
+        REQUIRE(probes.waitsSince() == 0);
+        REQUIRE(probes.opensSince() == 0);
+    }
+}
+
+TEST_CASE("A stalled disk costs a non-realtime block one deadline, however many voices wait", "[streaming][deadline]")
+{
+    // Four voices reach the end of their preloads in the same block while the disk workers
+    // start nothing. The block waits once, to its deadline; the other voices give up at
+    // the same deadline, and no later block waits for those streams again.
+    PiecesKit fixture(4, 36, 44100, HOST_RATE, 16,
+                      [](int p, int ch, juce::int64 i) { return noise(ch, i, static_cast<juce::uint32>(60 + p)); });
+    RenderOptions options;
+    options.numChannels = 2;
+    Rig rig(options);
+    rig.load(fixture.kit);
+
+    constexpr int TIMEOUT_MS = 300;
+    rig.streamer().setNonRealtimeTimeoutMs(TIMEOUT_MS);
+    rig.streamer().setWorkersPaused(true);
+
+    const int preload = flam::SampleStreamingManager::getPreloadSamples(HOST_RATE);
+    std::vector<juce::int64> starts;
+    std::vector<Event> events;
+    SECTION("all run out at the same point of the block")
+    {
+        starts = { 0, 0, 0, 0 };
+    }
+    SECTION("each runs out between two events of the same block")
+    {
+        // Voice i runs out at end + 64 i, all in the block that starts at `end`, and an
+        // event (a note nothing plays) splits that block there: each voice runs out in its
+        // own part. One deadline per part would cost four.
+        const int block = options.blockSize;
+        const juce::int64 first = (block - preload % block) % block;
+        const juce::int64 end = first + preload;
+        REQUIRE(end % block == 0);
+        REQUIRE(3 * 64 < block);
+        for (int i = 0; i < 4; ++i)
+        {
+            starts.push_back(first + 64 * i);
+            if (i > 0)
+                events.push_back({ end + 64 * i, 100 });
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        events.push_back({ starts[static_cast<size_t>(i)], 36 + i });
+    std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.frame < b.frame; });
+
+    const juce::int64 total = 44100 + 1024;
+    const Probes probes;
+    const auto start = Clock::now();
+    const auto audio = rig.play(events, total);
+    const double elapsed = msSince(start);
+    rig.streamer().setWorkersPaused(false);
+
+    INFO("render took " << elapsed << " ms; " << rig.engine.getStreamWaitTimeoutCount() << " streams timed out");
+    REQUIRE(elapsed >= TIMEOUT_MS * 0.9);
+    REQUIRE(elapsed < TIMEOUT_MS * 2.5);   // one deadline, not one per voice, block or part
+    REQUIRE(rig.engine.getStreamWaitTimeoutCount() == 4);
+    REQUIRE(probes.waitsSince() >= 1);
+    REQUIRE(probes.opensSince() == 0);
+
+    // The preloads played; the rest of each hit is silence.
+    juce::AudioBuffer<float> expected(2, static_cast<int>(total));
+    expected.clear();
+    for (int i = 0; i < 4; ++i)
+    {
+        juce::AudioBuffer<float> head(2, preload);
+        for (int ch = 0; ch < 2; ++ch)
+            head.copyFrom(ch, 0, fixture.sources[static_cast<size_t>(i)], ch, 0, preload);
+        addHit(expected, head, starts[static_cast<size_t>(i)], attackEnvelope(preload));
+    }
+    const auto lastEnd = static_cast<int>(*std::max_element(starts.begin(), starts.end()) + preload);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        float worst = 0.0f;
+        for (int i = 0; i < lastEnd; ++i)
+            worst = juce::jmax(worst, std::abs(audio.getSample(ch, i) - expected.getSample(ch, i)));
+        REQUIRE(worst < 1.0e-6f);
+        REQUIRE(audio.getMagnitude(ch, lastEnd, static_cast<int>(total) - lastEnd) == 0.0f);
+    }
+}
+
+TEST_CASE("A pad hit while a non-realtime render waits for the disk is dropped at once", "[streaming][pads]")
+{
+    // The render holds the voices while it waits; the pad doesn't spin on them for the
+    // wait's length. It is dropped (counted), not deferred: a deferred hit would land at
+    // an arbitrary point of the bounce.
+    LongSampleKit fixture;
+    const juce::int64 total = LONG_FRAMES + 1024;
+    Rig rig(RenderOptions{});
+    rig.load(fixture.kit);
+    rig.streamer().setWorkersPaused(true);
+
+    juce::AudioBuffer<float> audio;
+    std::thread render([&] { audio = rig.play({ { 0, 36 } }, total); });
+    const bool waiting = waitFor([&] { return rig.streamer().hasWaitingConsumers(); }, 10000);
+
+    const auto droppedBefore = rig.engine.getDroppedControlCount();
+    const auto start = Clock::now();
+    rig.engine.triggerNote(36, 1.0f);
+    const double padMs = msSince(start);
+    const auto droppedAfter = rig.engine.getDroppedControlCount();
+
+    rig.streamer().setWorkersPaused(false);
+    render.join();
+
+    REQUIRE(waiting);
+    INFO("the pad call took " << padMs << " ms");
+    // Well inside the lock timeout: spinning until it would take all of it.
+    REQUIRE(padMs < flam::VoiceManager::CONTROL_LOCK_TIMEOUT_MS / 2.0);
+    REQUIRE(droppedAfter == droppedBefore + 1);
+    REQUIRE(maxDifference(audio, fixture.expected(0, total)) == 0.0f);   // complete, without the pad hit
+}
+
+TEST_CASE("Eighty streaming voices share a bounded set of open files", "[streaming][files]")
+{
+    // Every piece is its own file, and every voice streams at once. Each piece sounds only
+    // in its own 200-frame window past the preload, so the mix of all 80 is exact in any
+    // summing order.
+    constexpr int PIECES = 80, SPAN = 200, FRAMES = 22050;
+    const int preload = flam::SampleStreamingManager::getPreloadSamples(HOST_RATE);
+    REQUIRE(preload + PIECES * SPAN <= FRAMES);
+    PiecesKit fixture(PIECES, 30, FRAMES, HOST_RATE, PIECES, [preload](int p, int ch, juce::int64 i)
+    {
+        const auto from = static_cast<juce::int64>(preload + p * SPAN);
+        return i >= from && i < from + SPAN ? noise(ch, i, static_cast<juce::uint32>(100 + p)) : 0.0f;
+    });
+
+    RenderOptions options;
+    options.numChannels = 2;
+    Rig rig(options);
+    rig.load(fixture.kit);
+
+    const juce::int64 total = FRAMES + 1024;
+    juce::AudioBuffer<float> expected(2, static_cast<int>(total));
+    expected.clear();
+    std::vector<Event> events;
+    for (int p = 0; p < PIECES; ++p)
+    {
+        addHit(expected, fixture.sources[static_cast<size_t>(p)], 0, attackEnvelope(FRAMES));
+        events.push_back({ 0, 30 + p });
+    }
+
+    const int fdsBefore = countOpenFds();
+    std::atomic<bool> done{ false };
+    std::atomic<int> maxOpen{ 0 }, maxFds{ 0 };
+    std::thread monitor([&]
+    {
+        while (!done.load())
+        {
+            maxOpen.store(juce::jmax(maxOpen.load(), rig.streamer().getNumOpenFiles()));
+            maxFds.store(juce::jmax(maxFds.load(), countOpenFds()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    const auto audio = rig.play(events, total);
+    done.store(true);
+    monitor.join();
+
+    // The promise (see MAX_OPEN_FILES): a few dozen files per engine, far fewer than the
+    // voices, so several instances in one host stay inside macOS's default soft limit of
+    // 256 descriptors.
+    constexpr int LIMIT = 32;
+    INFO("open sample files: up to " << maxOpen.load() << "; descriptors " << fdsBefore << " -> up to " << maxFds.load());
+    REQUIRE(flam::SampleStreamingManager::MAX_OPEN_FILES <= LIMIT);
+    REQUIRE(rig.engine.getStreamUnderrunCount() == 0);
+    REQUIRE(maxDifference(audio, expected) == 0.0f);
+    REQUIRE(maxOpen.load() > 1);
+    REQUIRE(maxOpen.load() <= LIMIT);
+    REQUIRE(rig.streamer().getNumOpenFiles() <= LIMIT);
+    if (fdsBefore >= 0)
+        REQUIRE(maxFds.load() - fdsBefore <= LIMIT + 8);   // a few for the test's own scans
+}
+
+TEST_CASE("A sample file that can't be opened for a while is retried, and a bounce waits for it", "[streaming][retry]")
+{
+    LongSampleKit fixture;
+    const juce::int64 total = LONG_FRAMES + 1024;
+    const auto expected = fixture.expected(0, total);
+    Rig rig(RenderOptions{});
+    rig.load(fixture.kit);
+    const auto wav = fixture.temp.dir.getChildFile("samples/long.wav");
+    const auto away = wav.getSiblingFile("long.wav.away");
+    const auto failuresBefore = rig.streamer().getReadFailureCount();
+
+    SECTION("back after a few retries (a drive spinning up): the bounce is complete")
+    {
+        REQUIRE(wav.moveFileTo(away));
+        std::atomic<bool> restored{ false };
+        std::thread restorer([&]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            restored.store(away.moveFileTo(wav));
+        });
+        const auto audio = rig.play({ { 0, 36 } }, total);
+        restorer.join();
+
+        REQUIRE(restored.load());
+        REQUIRE(rig.streamer().getReadFailureCount() > failuresBefore);   // it did fail first
+        REQUIRE(rig.engine.getStreamWaitTimeoutCount() == 0);
+        REQUIRE(maxDifference(audio, expected) == 0.0f);
+    }
+
+    SECTION("gone for good: the bounce gives up on that stream, not on the deadline")
+    {
+        REQUIRE(wav.moveFileTo(away));
+        const auto start = Clock::now();
+        const auto audio = rig.play({ { 0, 36 } }, total);
+        const double elapsed = msSince(start);
+        REQUIRE(away.moveFileTo(wav));
+
+        INFO("render took " << elapsed << " ms");
+        REQUIRE(elapsed < 10000.0);   // NON_REALTIME_GIVE_UP_FAILURES failures: about 2.3 s
+        REQUIRE(rig.engine.getStreamWaitTimeoutCount() == 0);
+        REQUIRE(rig.streamer().getReadFailureCount() - failuresBefore
+                >= static_cast<uint64_t>(flam::SampleStreamingManager::NON_REALTIME_GIVE_UP_FAILURES));
+        const int preload = flam::SampleStreamingManager::getPreloadSamples(HOST_RATE);
+        for (int ch = 0; ch < MIC_CHANNELS; ++ch)
+        {
+            REQUIRE(firstMismatch(audio, expected, ch, 0, preload) == -1);
+            REQUIRE(audio.getMagnitude(ch, preload, static_cast<int>(total) - preload) == 0.0f);
+        }
+    }
+}
+
+TEST_CASE("A cache fill whose file fails is tried again later, not given up for good", "[streaming][cache][retry]")
+{
+    CacheKit fixture;
+    Rig rig(CacheKit::options());
+    rig.load(fixture.kit);
+    const juce::int64 total = CacheKit::HOST_FRAMES + 1024;
+    const auto wav = fixture.temp.dir.getChildFile("samples/p0.wav");
+    const auto away = wav.getSiblingFile("p0.wav.away");
+    REQUIRE(wav.moveFileTo(away));
+
+    // Two hits make A a candidate (real time: its streams fail too, and play silence).
+    rig.engine.setNonRealtime(false);
+    rig.play({ { 0, 36 } }, total);
+    rig.play({ { 0, 36 } }, total);
+    REQUIRE(waitFor([&] { return rig.cache().abandoned >= 1; }, 10000));
+    REQUIRE(rig.cache().fills == 0);
+
+    REQUIRE(away.moveFileTo(wav));
+    REQUIRE(waitFor([&] { return rig.cache().fills >= 1; }, 10000));   // after RETRY_AFTER_MS
+
+    rig.engine.setNonRealtime(true);
+    const auto hits = rig.cache().hits;
+    REQUIRE(maxDifference(rig.play({ { 0, 36 } }, total), expectedHit(fixture.convertedA, 0, total, CacheKit::HOST))
+            == 0.0f);
+    REQUIRE(rig.cache().hits == hits + 1);
+}
+
+TEST_CASE("A stream keeps the tail tier it started with when the render mode changes mid-hit", "[streaming][resampler][tier]")
+{
+    // A hit starts in a real-time block (realtime tier), then the host switches to an
+    // offline bounce. The stream stays on the realtime tier: no filter change mid-tail
+    // without a crossfade, so the output is that tier's, exactly.
+    TempDir temp;
+    const int frames = static_cast<int>(HOST_RATE * 1.5);
+    writeWav(temp.dir.getChildFile("samples/long.wav"), 2, frames, HOST_RATE,
+             [](int ch, juce::int64 i) { return noise(ch, i, 77); });
+    const auto kit = writeKit(temp.dir, { { "samples/long.wav", 36 } }, 16, 2);
+    const juce::int64 at = 100, total = at + static_cast<juce::int64>(1.5 * 48000.0) + 1024;
+
+    RenderOptions options;
+    options.hostRate = 48000.0;
+    options.numChannels = 2;
+    options.cacheBudget = 0;
+    options.tailQuality = TailQuality::realtime;
+    const auto reference = render(kit, { { at, 36 } }, total, options).audio;   // complete
+    options.tailQuality = TailQuality::best;
+    const auto best = render(kit, { { at, 36 } }, total, options).audio;
+    REQUIRE(maxDifference(reference, best) > 0.0f);   // the tiers do differ
+
+    options.tailQuality = TailQuality::automatic;
+    options.nonRealtime = false;
+    Rig rig(options);
+    rig.load(kit);
+    const auto first = rig.play({ { at, 36 } }, 512);   // real time: the realtime tier
+    rig.engine.setNonRealtime(true);                     // automatic would now pick best
+    const auto rest = rig.play({}, total - 512);
+
+    juce::AudioBuffer<float> heard(2, static_cast<int>(total));
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        heard.copyFrom(ch, 0, first, ch, 0, 512);
+        heard.copyFrom(ch, 512, rest, ch, 0, rest.getNumSamples());
+    }
+    REQUIRE(rig.engine.getStreamUnderrunCount() == 0);   // the first block plays the preload
+    REQUIRE(maxDifference(heard, reference) == 0.0f);
+}
+
+TEST_CASE("Idle disk workers back off instead of polling", "[streaming][idle]")
+{
+    LongSampleKit fixture;
+    Rig rig(RenderOptions{});
+    auto passesOver = [&](int ms)
+    {
+        const auto before = rig.streamer().getWorkerPassCount();
+        juce::Thread::sleep(ms);
+        return rig.streamer().getWorkerPassCount() - before;
+    };
+
+    juce::Thread::sleep(100);
+    const auto noKit = passesOver(500);       // no rings to fill: asleep until woken
+    rig.load(fixture.kit);
+    juce::Thread::sleep(200);                 // backed off fully
+    const auto idleKit = passesOver(500);     // a kit, no voice
+
+    INFO("worker passes in 500 ms: " << noKit << " without a kit, " << idleKit << " with an idle kit ("
+                                     << rig.streamer().getNumDiskWorkers() << " workers)");
+    REQUIRE(noKit <= 10);
+    // At most one pass per 16 ms per worker (about 63 for two); a fixed 2 ms poll is 500.
+    REQUIRE(idleKit <= static_cast<uint64_t>(rig.streamer().getNumDiskWorkers()) * 50);
 }
 
 // ---------------------------------------------------------------------------

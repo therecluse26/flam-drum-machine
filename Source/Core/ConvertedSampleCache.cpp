@@ -109,12 +109,19 @@ ConvertedSampleCache::Entry* ConvertedSampleCache::nextFill()
         return filling;
 
     const size_t maxEntryBytes = budget.load(std::memory_order_relaxed) / 4;
+    const auto nowMs = juce::Time::getMillisecondCounter();
 
     const SampleLayer* chosenLayer = nullptr;
     Candidate* chosen = nullptr;
     for (auto& [layer, c] : candidates)
     {
-        if (c.entry != nullptr || c.failed || c.hits < ADMIT_AFTER_HITS || c.frames <= 0 || c.numChannels <= 0)
+        if (c.waiting)
+        {
+            if (static_cast<juce::int32>(nowMs - c.retryAtMs) < 0)
+                continue;
+            c.waiting = false;   // its file failed a while ago: try it again
+        }
+        if (c.entry != nullptr || c.hits < ADMIT_AFTER_HITS || c.frames <= 0 || c.numChannels <= 0)
             continue;
         const auto bytes = bytesFor(c);
         if (bytes == 0 || bytes > maxEntryBytes)
@@ -138,6 +145,7 @@ ConvertedSampleCache::Entry* ConvertedSampleCache::nextFill()
     entry->sourceRate = chosen->sourceRate;
     entry->audio.setSize(chosen->numChannels, static_cast<int>(chosen->frames));
     entry->bytes = needed;
+    entry->epoch = currentEpoch.load(std::memory_order_acquire);
 
     bytesOwned += needed;
     chosen->entry = entry.get();
@@ -222,17 +230,23 @@ bool ConvertedSampleCache::publish(Entry* entry)
 
     if (!consumerLock.tryEnter())
         return false;
-    const bool hasRoom = numPublished < MAX_ENTRIES;
-    if (hasRoom)
+    // Filled for an earlier kit or rate (unpublishAll() ran since nextFill()): its layer
+    // may be gone, and no voice may ever find it.
+    const bool listed = entry->epoch == epoch && numPublished < MAX_ENTRIES;
+    if (listed)
         published[static_cast<size_t>(numPublished++)] = entry;
     consumerLock.exit();
 
-    filling = nullptr;
-    if (hasRoom)
+    if (listed)
+    {
+        filling = nullptr;
         statFills.fetch_add(1, std::memory_order_relaxed);
+        updateCounts();
+    }
     else
-        abandon(entry);
-    updateCounts();
+    {
+        drop(entry);
+    }
     return true;
 }
 
@@ -240,9 +254,21 @@ void ConvertedSampleCache::abandon(Entry* entry)
 {
     if (entry == nullptr)
         return;
-    auto& c = candidates[entry->layer];
-    c.entry = nullptr;
-    c.failed = true;
+    auto it = candidates.find(entry->layer);
+    if (it != candidates.end())
+    {
+        it->second.waiting = true;
+        it->second.retryAtMs = juce::Time::getMillisecondCounter() + RETRY_AFTER_MS;
+    }
+    statAbandoned.fetch_add(1, std::memory_order_relaxed);
+    drop(entry);
+}
+
+void ConvertedSampleCache::drop(Entry* entry)
+{
+    auto it = candidates.find(entry->layer);
+    if (it != candidates.end() && it->second.entry == entry)
+        it->second.entry = nullptr;
     if (entry == filling)
         filling = nullptr;
     freeEntry(entry);
@@ -283,6 +309,13 @@ void ConvertedSampleCache::unpublishAll() noexcept
 
 void ConvertedSampleCache::reset()
 {
+    // Nothing may stay listed once its entry is freed, whoever published it since the last
+    // unpublishAll().
+    {
+        const juce::SpinLock::ScopedLockType lock(consumerLock);
+        unpublishAll();
+    }
+
     for (const auto& entry : owned)
         jassertquiet(entry->users.load(std::memory_order_acquire) == 0);
 
@@ -304,6 +337,7 @@ ConvertedSampleCache::Stats ConvertedSampleCache::getStats() const noexcept
     s.hits = statHits.load(std::memory_order_relaxed);
     s.fills = statFills.load(std::memory_order_relaxed);
     s.evictions = statEvictions.load(std::memory_order_relaxed);
+    s.abandoned = statAbandoned.load(std::memory_order_relaxed);
     return s;
 }
 

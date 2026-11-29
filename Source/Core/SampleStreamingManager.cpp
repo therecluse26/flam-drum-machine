@@ -3,7 +3,9 @@
 // See LICENSE in the repository root for full license text.
 
 #include "SampleStreamingManager.h"
+#include "RealtimeProbe.h"
 #include "../Formats/FlamKitLoader.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -14,8 +16,25 @@
 namespace flam {
 
 namespace {
-constexpr int IDLE_WAIT_MS = 2;   // worker poll interval when no ring needs data
-constexpr int READER_CACHE_SIZE = 64;
+// Idle workers poll, because the audio thread can't wake them (signalling a JUCE
+// WaitableEvent takes a std::mutex). Every 2 ms while a stream is open (a ring may need
+// data any moment); backing off to 16 ms when nothing streams (a new stream's 100 ms
+// preload covers that); and, with no stream pool at all, only when woken (a pool being
+// installed, a ServiceLock released, a non-realtime waiter), or once a second.
+constexpr int IDLE_WAIT_MS = 2;
+constexpr int IDLE_MAX_WAIT_MS = 16;
+constexpr int IDLE_NO_POOL_WAIT_MS = 1000;
+
+/** How long a stream whose file failed waits before a worker tries it again. */
+juce::uint32 retryDelayMs(uint32_t failures) noexcept
+{
+    return juce::jmin(1000u, 20u << juce::jmin(failures > 0 ? failures - 1 : 0u, 6u));
+}
+
+bool reached(juce::uint32 nowMs, juce::uint32 atMs) noexcept
+{
+    return static_cast<juce::int32>(nowMs - atMs) >= 0;
+}
 
 double threadCpuSeconds() noexcept
 {
@@ -28,9 +47,181 @@ double threadCpuSeconds() noexcept
 }
 } // namespace
 
+// ---- Reader pool --------------------------------------------------------------------------
+
+/**
+ * The sample files open for the disk workers: shared by all of them, at most `capacity`
+ * at once, least recently used closed first. A reader keeps a file position, so each is
+ * leased to one worker at a time; two workers reading one file each get a reader.
+ * Workers only (a mutex); clear() with the workers idle.
+ */
+class SampleStreamingManager::ReaderPool
+{
+    struct Entry
+    {
+        juce::String path;
+        std::unique_ptr<juce::AudioFormatReader> reader;
+        uint64_t lastUse{0};
+        bool inUse{false};
+    };
+
+public:
+    /** A leased reader; returned to the pool when destroyed. */
+    class Lease
+    {
+    public:
+        Lease() = default;
+        Lease(ReaderPool& owner, Entry* leased) noexcept : pool(&owner), entry(leased) {}
+        Lease(Lease&& other) noexcept
+            : pool(std::exchange(other.pool, nullptr)), entry(std::exchange(other.entry, nullptr)), keep(other.keep)
+        {
+        }
+        Lease& operator=(Lease&&) = delete;
+        ~Lease()
+        {
+            if (pool != nullptr && entry != nullptr)
+                pool->giveBack(entry, keep);
+        }
+
+        juce::AudioFormatReader* get() const noexcept { return entry != nullptr ? entry->reader.get() : nullptr; }
+        /** A read failed: close the file instead of reusing the reader. */
+        void discard() noexcept { keep = false; }
+
+    private:
+        ReaderPool* pool{nullptr};
+        Entry* entry{nullptr};
+        bool keep{true};
+    };
+
+    explicit ReaderPool(int maxOpen) : capacity(maxOpen) {}
+
+    /** A reader for `file`, opened with `formats` (the caller's) if none is idle. An
+     *  empty lease if the file can't be opened, even after closing every idle file (the
+     *  process may be out of descriptors); the caller retries later. */
+    Lease acquire(const juce::File& file, juce::AudioFormatManager& formats)
+    {
+        const auto path = file.getFullPathName();
+        std::unique_ptr<Entry> evicted;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            for (auto& e : entries)
+            {
+                if (!e->inUse && e->path == path)
+                {
+                    e->inUse = true;
+                    return { *this, e.get() };
+                }
+            }
+            // Full: close the least recently used idle file. capacity >= workers, so one
+            // is idle (every other worker leases at most one reader or opens one).
+            if (static_cast<int>(entries.size()) + opening >= capacity)
+                evicted = takeLeastRecentIdle();
+            ++opening;
+        }
+        evicted.reset();   // closes the file, outside the lock
+
+        auto reader = open(file, formats);
+        if (reader == nullptr)
+        {
+            closeIdle();
+            reader = open(file, formats);
+        }
+
+        const std::lock_guard<std::mutex> lock(mutex);
+        --opening;
+        if (reader == nullptr)
+            return {};
+        auto entry = std::make_unique<Entry>();
+        entry->path = path;
+        entry->reader = std::move(reader);
+        entry->lastUse = ++clock;
+        entry->inUse = true;
+        entries.push_back(std::move(entry));
+        numOpen.store(static_cast<int>(entries.size()), std::memory_order_relaxed);
+        return { *this, entries.back().get() };
+    }
+
+    /** Closes every file. No lease may be outstanding (the workers are idle). */
+    void clear()
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& e : entries)
+            jassertquiet(!e->inUse);
+        entries.clear();
+        numOpen.store(0, std::memory_order_relaxed);
+    }
+
+    int getNumOpen() const noexcept { return numOpen.load(std::memory_order_relaxed); }
+
+private:
+    static std::unique_ptr<juce::AudioFormatReader> open(const juce::File& file, juce::AudioFormatManager& formats)
+    {
+        FLAM_RT_FILE_OPEN();
+        return std::unique_ptr<juce::AudioFormatReader>(formats.createReaderFor(file));
+    }
+
+    void giveBack(Entry* entry, bool keep)
+    {
+        std::unique_ptr<Entry> closed;
+        const std::lock_guard<std::mutex> lock(mutex);
+        entry->inUse = false;
+        entry->lastUse = ++clock;
+        if (!keep)
+        {
+            auto it = std::find_if(entries.begin(), entries.end(), [entry](const auto& e) { return e.get() == entry; });
+            if (it != entries.end())
+            {
+                closed = std::move(*it);
+                entries.erase(it);
+                numOpen.store(static_cast<int>(entries.size()), std::memory_order_relaxed);
+            }
+        }
+        // `closed` is destroyed after the lock is released (declared before it).
+    }
+
+    /** Mutex held: removes the least recently used idle entry, if any. */
+    std::unique_ptr<Entry> takeLeastRecentIdle()
+    {
+        auto lru = entries.end();
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (!(*it)->inUse && (lru == entries.end() || (*it)->lastUse < (*lru)->lastUse))
+                lru = it;
+        if (lru == entries.end())
+            return {};
+        auto entry = std::move(*lru);
+        entries.erase(lru);
+        numOpen.store(static_cast<int>(entries.size()), std::memory_order_relaxed);
+        return entry;
+    }
+
+    void closeIdle()
+    {
+        std::vector<std::unique_ptr<Entry>> closed;
+        const std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = entries.begin(); it != entries.end();)
+        {
+            if ((*it)->inUse)
+            {
+                ++it;
+                continue;
+            }
+            closed.push_back(std::move(*it));
+            it = entries.erase(it);
+        }
+        numOpen.store(static_cast<int>(entries.size()), std::memory_order_relaxed);
+    }
+
+    const int capacity;
+    std::mutex mutex;
+    std::vector<std::unique_ptr<Entry>> entries;
+    int opening{0};
+    uint64_t clock{0};
+    std::atomic<int> numOpen{0};
+};
+
 // ---- Worker -------------------------------------------------------------------------------
 
-/** One disk worker: its own service mutex, open readers and conversion scratch. */
+/** One disk worker: its own service mutex, file formats and conversion scratch. */
 class SampleStreamingManager::Worker : public juce::Thread
 {
 public:
@@ -42,32 +233,22 @@ public:
         formats.registerBasicFormats();
     }
 
-    ~Worker() override { stopThread(2000); }
+    ~Worker() override { stop(); }
+
+    /** Stops the thread without ever killing it: a read stalled on a network share would
+     *  otherwise die holding the service mutex and a half-written ring. */
+    void stop()
+    {
+        signalThreadShouldExit();
+        notify();
+        if (!waitForThreadToExit(2000))
+        {
+            juce::Logger::writeToLog("FlamDiskStreamer: waiting for a disk read to finish");
+            waitForThreadToExit(-1);
+        }
+    }
 
     void run() override { owner.workerLoop(*this); }
-
-    /** Open reader for the file, reusing a cached one (LRU). */
-    juce::AudioFormatReader* getReader(const juce::File& file)
-    {
-        const auto& path = file.getFullPathName();
-        for (auto it = readers.begin(); it != readers.end(); ++it)
-        {
-            if (it->path == path)
-            {
-                readers.splice(readers.begin(), readers, it);   // promote; keeps the pointer valid
-                return readers.front().reader.get();
-            }
-        }
-
-        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
-        if (!reader)
-            return nullptr;   // never cache a null reader
-
-        readers.push_front({ path, std::move(reader) });
-        if (static_cast<int>(readers.size()) > READER_CACHE_SIZE)
-            readers.pop_back();   // closes the least recently used file
-        return readers.front().reader.get();
-    }
 
     /** Planar scratch, numChannels x frames; grows on the worker thread only. */
     float* const* sourceScratch(int numChannels, juce::int64 frames)
@@ -94,18 +275,9 @@ public:
     const int index;
     std::mutex serviceMutex;   // held around each unit of work; see ServiceLock
     std::atomic<double> cpuSeconds{0.0};
-
-    struct CachedReader
-    {
-        juce::String path;
-        std::unique_ptr<juce::AudioFormatReader> reader;
-    };
-    // Bounded LRU of open readers keyed by path (MRU first). A kit hammers the same files,
-    // so re-opening a WAV (open + header parse) per read would be wasted work.
-    std::list<CachedReader> readers;
+    juce::AudioFormatManager formats;
 
 private:
-    juce::AudioFormatManager formats;
     std::vector<float> source, seam;
     float* sourcePointers[MAX_CHANNELS]{};
     float* seamPointers[MAX_CHANNELS]{};
@@ -124,16 +296,21 @@ SampleStreamingManager::SampleStreamingManager(int slotCount, juce::SpinLock& co
         seamWeights[i] = static_cast<float>(0.5 - 0.5 * std::cos(juce::MathConstants<double>::pi
                                                                 * (static_cast<double>(i) + 0.5) / SEAM_FRAMES));
 
-    for (int i = 0; i < juce::jmax(1, numDiskWorkers); ++i)
+    const int numWorkers = juce::jmax(1, numDiskWorkers);
+    readers = std::make_unique<ReaderPool>(juce::jmax(MAX_OPEN_FILES, numWorkers));
+    for (int i = 0; i < numWorkers; ++i)
         workers.push_back(std::make_unique<Worker>(*this, i));
 }
 
 SampleStreamingManager::~SampleStreamingManager()
 {
     for (auto& worker : workers)
+    {
         worker->signalThreadShouldExit();
+        worker->notify();
+    }
     for (auto& worker : workers)
-        worker->stopThread(2000);
+        worker->stop();
 }
 
 void SampleStreamingManager::prepareToPlay(double sampleRate, int)
@@ -144,10 +321,44 @@ void SampleStreamingManager::prepareToPlay(double sampleRate, int)
 
 void SampleStreamingManager::startDiskWorkers()
 {
-    // The audio thread never wakes a worker (signalling takes a lock); they poll.
+    // Not the audio thread: it never wakes a worker (signalling takes a lock); they poll.
+    // Woken here because a new pool or converters may have work for them.
     for (auto& worker : workers)
         if (!worker->isThreadRunning())
             worker->startThread(juce::Thread::Priority::high);
+    notifyWorkers();
+}
+
+void SampleStreamingManager::setWorkersPaused(bool paused)
+{
+    workersPaused.store(paused, std::memory_order_release);
+    if (paused)
+    {
+        // Wait out a pass already under way; any later one sees the flag (it is checked
+        // again under the service mutex).
+        for (auto& worker : workers)
+        {
+            const std::lock_guard<std::mutex> drain(worker->serviceMutex);
+        }
+    }
+    else
+    {
+        notifyWorkers();
+    }
+}
+
+int SampleStreamingManager::getNumOpenFiles() const noexcept
+{
+    return readers->getNumOpen();
+}
+
+int SampleStreamingManager::idleWaitMs(bool streamsOpen, int idlePasses) const noexcept
+{
+    if (poolChannels.load(std::memory_order_relaxed) <= 0)
+        return IDLE_NO_POOL_WAIT_MS;
+    if (streamsOpen)
+        return IDLE_WAIT_MS;
+    return juce::jmin(IDLE_MAX_WAIT_MS, IDLE_WAIT_MS << juce::jmin(idlePasses, 3));
 }
 
 void SampleStreamingManager::releaseResources()
@@ -218,6 +429,7 @@ SampleStreamingManager::ServiceLock::~ServiceLock()
     for (auto it = owner.workers.rbegin(); it != owner.workers.rend(); ++it)
         (*it)->serviceMutex.unlock();
     owner.serviceLockRequests.fetch_sub(1, std::memory_order_acq_rel);
+    owner.notifyWorkers();   // they backed off while it was held
 }
 
 void SampleStreamingManager::swapPool(std::unique_ptr<Pool>& newPool) noexcept
@@ -236,8 +448,7 @@ void SampleStreamingManager::swapConverters(std::unique_ptr<const ConverterBank>
 
 void SampleStreamingManager::clearReaderCache()
 {
-    for (auto& worker : workers)
-        worker->readers.clear();
+    readers->clear();
 }
 
 int SampleStreamingManager::getPoolChannels() const noexcept
@@ -291,6 +502,7 @@ bool SampleStreamingManager::openStream(int slot, const SampleLayer& layer, juce
     s.endFrame.store(endFrame, std::memory_order_relaxed);
     s.readFloor.store(startFrame, std::memory_order_relaxed);
     s.seamStart.store(startFrame, std::memory_order_relaxed);
+    s.bestTail.store(getTailQuality() == ConversionQuality::best, std::memory_order_relaxed);
     // Release: a worker that sees this generation sees every field above.
     s.writeHead.store(pack(s.generation, startFrame), std::memory_order_release);
     s.streaming.store(true, std::memory_order_release);
@@ -339,22 +551,34 @@ void SampleStreamingManager::notifyWorkers()
         worker->notify();
 }
 
-juce::int64 SampleStreamingManager::waitForFrames(int slot, juce::int64 frameEnd)
+juce::int64 SampleStreamingManager::waitForFrames(int slot, juce::int64 frameEnd, juce::uint32 deadlineMs)
 {
     auto available = getAvailableEnd(slot);
     if (available >= frameEnd || slot < 0 || slot >= numSlots)
         return available;
 
-    const auto& s = slots[static_cast<size_t>(slot)];
+    auto& s = slots[static_cast<size_t>(slot)];
     const auto generation = s.generation;
-    const auto startMs = juce::Time::getMillisecondCounter();
+    if (s.abandonedGeneration == generation)
+        return available;   // this stream already timed out: don't stall every block on it
 
-    waitingConsumers.fetch_add(1, std::memory_order_acq_rel);
-    while (available < frameEnd
-           && s.failedGeneration.load(std::memory_order_acquire) != generation
-           && serviceLockRequests.load(std::memory_order_acquire) == 0
-           && juce::Time::getMillisecondCounter() - startMs < static_cast<juce::uint32>(NON_REALTIME_TIMEOUT_MS))
+    auto fileGaveUp = [&s, generation]
     {
+        const auto f = s.failure.load(std::memory_order_acquire);
+        return failureGeneration(f) == generation
+            && failureCount(f) >= static_cast<uint32_t>(NON_REALTIME_GIVE_UP_FAILURES);
+    };
+
+    FLAM_RT_BLOCKING_WAIT();
+    waitingConsumers.fetch_add(1, std::memory_order_acq_rel);
+    while (available < frameEnd && !fileGaveUp() && serviceLockRequests.load(std::memory_order_acquire) == 0)
+    {
+        if (reached(juce::Time::getMillisecondCounter(), deadlineMs))
+        {
+            s.abandonedGeneration = generation;
+            waitTimeouts.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
         notifyWorkers();      // wake them from their idle poll
         dataReady.wait(2);
         available = getAvailableEnd(slot);
@@ -367,34 +591,50 @@ juce::int64 SampleStreamingManager::waitForFrames(int slot, juce::int64 frameEnd
 
 void SampleStreamingManager::workerLoop(Worker& worker)
 {
+    int idlePasses = 0;
     while (!worker.threadShouldExit())
     {
         bool didWork = false;
-        if (serviceLockRequests.load(std::memory_order_acquire) == 0)
+        bool streamsOpen = false;
+        if (serviceLockRequests.load(std::memory_order_acquire) == 0
+            && !workersPaused.load(std::memory_order_acquire))
         {
             const std::lock_guard<std::mutex> service(worker.serviceMutex);
-            didWork = serviceOneSlot(worker);
-            if (!didWork && worker.index == 0)
-                didWork = serviceCache(worker);   // only when no ring needs data
+            if (!workersPaused.load(std::memory_order_acquire))
+            {
+                didWork = serviceOneSlot(worker, streamsOpen);
+                if (!didWork && worker.index == 0)
+                    didWork = serviceCache(worker);   // only when no ring needs data
+            }
         }
         worker.cpuSeconds.store(threadCpuSeconds(), std::memory_order_relaxed);
+        workerPasses.fetch_add(1, std::memory_order_relaxed);
 
         if (didWork)
         {
+            idlePasses = 0;
             if (waitingConsumers.load(std::memory_order_acquire) > 0)
                 dataReady.signal();
         }
         else
         {
-            worker.wait(IDLE_WAIT_MS);
+            worker.wait(idleWaitMs(streamsOpen, idlePasses));
+            idlePasses = juce::jmin(idlePasses + 1, 8);
         }
     }
 }
 
-bool SampleStreamingManager::serviceOneSlot(Worker& worker)
+bool SampleStreamingManager::serviceOneSlot(Worker& worker, bool& sawStream)
 {
     if (!pool || pool->numChannels <= 0)
         return false;
+
+    // A file that failed is retried once its backoff has passed.
+    auto backingOff = [](uint64_t failure, uint32_t generation, juce::uint32 nowMs)
+    {
+        return failureCount(failure) > 0 && failureGeneration(failure) == generation
+            && !reached(nowMs, failureRetryAt(failure));
+    };
 
     // Serve the ring closest to running dry: least buffered audio ahead of its reader.
     // Another worker may claim the same slot first; then pick again.
@@ -402,15 +642,19 @@ bool SampleStreamingManager::serviceOneSlot(Worker& worker)
     {
         int best = -1;
         juce::int64 bestRunway = std::numeric_limits<juce::int64>::max();
+        const auto nowMs = juce::Time::getMillisecondCounter();
 
         for (int i = 0; i < numSlots; ++i)
         {
             auto& s = slots[static_cast<size_t>(i)];
-            if (!s.streaming.load(std::memory_order_acquire) || s.claimed.load(std::memory_order_acquire))
+            if (!s.streaming.load(std::memory_order_acquire))
+                continue;
+            sawStream = true;
+            if (s.claimed.load(std::memory_order_acquire))
                 continue;
 
             const uint64_t head = s.writeHead.load(std::memory_order_acquire);
-            if (s.failedGeneration.load(std::memory_order_acquire) == generationOf(head))
+            if (backingOff(s.failure.load(std::memory_order_acquire), generationOf(head), nowMs))
                 continue;
 
             const juce::int64 written = frameOf(head);
@@ -437,7 +681,7 @@ bool SampleStreamingManager::serviceOneSlot(Worker& worker)
         if (!s.claimed.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
             continue;   // another worker took it
 
-        // Re-read under the claim: only the claimant writes this ring.
+        // Re-read under the claim: only the claimant writes this ring and its failure word.
         const uint64_t head = s.writeHead.load(std::memory_order_acquire);
         const uint32_t generation = generationOf(head);
         const juce::int64 floor = s.readFloor.load(std::memory_order_acquire);
@@ -446,17 +690,20 @@ bool SampleStreamingManager::serviceOneSlot(Worker& worker)
         const juce::int64 room  = juce::jmin(end, floor + RING_FRAMES) - start;
         const auto* layer = s.layer.load(std::memory_order_acquire);
         const auto* converters = s.converters.load(std::memory_order_acquire);
+        const bool bestTail = s.bestTail.load(std::memory_order_relaxed);
         const int numChannels = juce::jmin(s.numChannels.load(std::memory_order_relaxed), pool->numChannels);
+        const uint64_t failure = s.failure.load(std::memory_order_acquire);
 
-        if (!s.streaming.load(std::memory_order_acquire) || room <= 0
-            || s.failedGeneration.load(std::memory_order_acquire) == generation)
+        if (!s.streaming.load(std::memory_order_acquire) || room <= 0 || backingOff(failure, generation, nowMs))
         {
             s.claimed.store(false, std::memory_order_release);
             continue;
         }
 
         const int count = static_cast<int>(juce::jmin(room, static_cast<juce::int64>(MAX_READ_FRAMES)));
-        auto* reader = (layer != nullptr && numChannels > 0) ? worker.getReader(layer->sampleFile) : nullptr;
+        auto lease = (layer != nullptr && numChannels > 0) ? readers->acquire(layer->sampleFile, worker.formats)
+                                                           : ReaderPool::Lease();
+        auto* reader = lease.get();
 
         bool ok = reader != nullptr;
         if (ok && converters == nullptr)
@@ -481,16 +728,27 @@ bool SampleStreamingManager::serviceOneSlot(Worker& worker)
         }
         else if (ok)
         {
-            ok = readConverted(worker, *reader, *converters, best, numChannels, start, count,
+            ok = readConverted(worker, *reader, *converters, bestTail, best, numChannels, start, count,
                                s.seamStart.load(std::memory_order_relaxed));
         }
 
         if (!ok)
         {
-            s.failedGeneration.store(generation, std::memory_order_release);   // stop retrying
+            // The file couldn't be opened or read: a drive waking up, a share reconnecting,
+            // or the process out of file descriptors. Retry with backoff.
+            if (reader != nullptr)
+                lease.discard();
+            readFailures.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t failures = (failureGeneration(failure) == generation ? failureCount(failure) : 0u) + 1u;
+            s.failure.store(packFailure(generation, failures,
+                                        juce::Time::getMillisecondCounter() + retryDelayMs(failures)),
+                            std::memory_order_release);
         }
         else
         {
+            if (failureCount(failure) > 0)
+                s.failure.store(0, std::memory_order_release);
+
             // Publish. Fails (and the frames are discarded) if the stream was closed or
             // reopened while we read; a reopened stream's frames are rewritten first.
             auto expectedHead = head;
@@ -506,10 +764,10 @@ bool SampleStreamingManager::serviceOneSlot(Worker& worker)
 }
 
 bool SampleStreamingManager::readConverted(Worker& worker, juce::AudioFormatReader& reader,
-                                           const RateConverters& converters, int slot, int numChannels,
-                                           juce::int64 start, int count, juce::int64 seamStart)
+                                           const RateConverters& converters, bool bestTail, int slot,
+                                           int numChannels, juce::int64 start, int count, juce::int64 seamStart)
 {
-    const auto& tier = converters.forQuality(getTailQuality());
+    const auto& tier = bestTail ? converters.best : converters.realtime;
 
     // A realtime tail starts from the best tier, which made the preload before it, and
     // crossfades to the realtime tier over SEAM_FRAMES.
@@ -578,12 +836,15 @@ bool SampleStreamingManager::serviceCache(Worker& worker)
         return cache.publish(entry);   // false: the consumer lock was busy, retry later
 
     const auto* converters = converterBank ? converterBank->find(entry->sourceRate) : nullptr;
-    auto* reader = (converters != nullptr && entry->layer != nullptr) ? worker.getReader(entry->layer->sampleFile)
-                                                                      : nullptr;
     const int numChannels = juce::jmin(entry->audio.getNumChannels(), MAX_CHANNELS);
-    if (reader == nullptr || numChannels <= 0)
+    auto lease = (converters != nullptr && entry->layer != nullptr && numChannels > 0)
+                     ? readers->acquire(entry->layer->sampleFile, worker.formats)
+                     : ReaderPool::Lease();
+    auto* reader = lease.get();
+    if (reader == nullptr)
     {
-        cache.abandon(entry);
+        readFailures.fetch_add(1, std::memory_order_relaxed);
+        cache.abandon(entry);   // the layer may be admitted again after RETRY_AFTER_MS
         return true;
     }
 
@@ -595,6 +856,8 @@ bool SampleStreamingManager::serviceCache(Worker& worker)
     auto* const* source = worker.sourceScratch(numChannels, range.getLength());
     if (!reader->read(source, numChannels, range.getStart(), static_cast<int>(range.getLength())))
     {
+        lease.discard();
+        readFailures.fetch_add(1, std::memory_order_relaxed);
         cache.abandon(entry);
         return true;
     }
