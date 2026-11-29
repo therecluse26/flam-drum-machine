@@ -104,6 +104,7 @@ public:
         testSaveRoundTripPreservesEveryField();
         testNonFiniteValuesFailToLoad();
         testNonFiniteValuesRefuseToSave();
+        testControlCharactersRoundTrip();
     }
 
 private:
@@ -570,6 +571,69 @@ private:
         FlamKitLoader loader;
         expect(loader.saveKit(makeKit(), kitFile), loader.getLastError());
         expect(loader.loadKit(kitFile) != nullptr, loader.getLastError());
+
+        dir.deleteRecursively();
+    }
+
+    void testControlCharactersRoundTrip()
+    {
+        beginTest("Control and other non-printable characters in strings are escaped and round-trip");
+
+        // Every C0 control, DEL, the C1 range (NEL is a YAML line break), the Unicode line and
+        // paragraph separators and BOM, plus printable non-ASCII that must stay as it is.
+        juce::String awkward("a");
+        for (juce::juce_wchar c = 1; c < 0x20; ++c)
+            awkward << c;
+        for (juce::juce_wchar c : { 0x7f, 0x80, 0x85, 0x9f, 0x2028, 0x2029, 0xfeff, 0xe9, 0x2713, 0x1d11e })
+            awkward << c;
+        awkward << "\"\\z";
+
+        auto dir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getNonexistentChildFile("flamkit_control_chars", "", false);
+        dir.createDirectory();
+        const auto kitFile = dir.getChildFile("flamkit.yaml");
+
+        DrumKit kit;
+        kit.name = "Kit " + awkward;
+        kit.description = awkward;
+        kit.tags = { awkward };
+        kit.channelNames = { awkward };
+        DrumPiece piece;
+        piece.name = awkward;
+        Articulation art;
+        art.name = awkward;
+        art.layers.resize(1);
+        piece.articulations.push_back(art);
+        kit.pieces.push_back(piece);
+
+        FlamKitLoader loader;
+        expect(loader.saveKit(kit, kitFile), loader.getLastError());
+
+        // Nothing but printable text and the '\n' line ends may appear raw in the file.
+        const auto text = kitFile.loadFileAsString();
+        int rawControls = 0;
+        for (auto p = text.getCharPointer(); !p.isEmpty();)
+        {
+            const auto c = p.getAndAdvance();
+            if (c != '\n' && (c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+                              || c == 0x2028 || c == 0x2029 || c == 0xfeff))
+                ++rawControls;
+        }
+        expectEquals(rawControls, 0);
+        expect(text.contains("\\u0001") && text.contains("\\u0085") && text.contains("\\u2028"), text);
+        expect(text.containsChar((juce::juce_wchar) 0x2713), "printable non-ASCII stays raw");
+
+        auto loaded = loader.loadKit(kitFile);
+        expect(loaded != nullptr, "reload failed: " + loader.getLastError());
+        if (loaded)
+        {
+            expect(loaded->name == kit.name, "name");
+            expect(loaded->description == awkward, "description");
+            expect(loaded->tags == kit.tags, "tags");
+            expect(loaded->channelNames == kit.channelNames, "channel names");
+            expect(loaded->pieces[0].name == awkward, "piece name");
+            expect(loaded->pieces[0].articulations[0].name == awkward, "articulation name");
+        }
 
         dir.deleteRecursively();
     }

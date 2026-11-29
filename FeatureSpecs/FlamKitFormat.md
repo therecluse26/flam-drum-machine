@@ -227,7 +227,7 @@ Nothing else is checked: MIDI note range, duplicate notes, velocity range order,
 
 ## What `saveKit` writes
 
-`FlamKitLoader::saveKit` writes `formatVersion` first, then every key in the tables above, including the ignored ones, so a kit loads back with the same values. Strings are double-quoted and escaped. Floats are written with the fewest digits that read back as the same value. Paths follow the [Paths](#paths) rules. Comments, unknown keys, `channels[].index` and the keys FlamKit does not read (such as `license`) are not preserved.
+`FlamKitLoader::saveKit` writes `formatVersion` first, then every key in the tables above, including the ignored ones, so a kit loads back with the same values. Strings are double-quoted, with `\`, `"`, line breaks, tabs and every other character YAML does not allow raw (control characters, `U+0085`, `U+2028`, `U+2029`, `U+FEFF`) written as escapes such as `\n` or `\u0001`. Floats are written with the fewest digits that read back as the same value. Paths follow the [Paths](#paths) rules. Comments, unknown keys, `channels[].index` and the keys FlamKit does not read (such as `license`) are not preserved.
 
 `saveKit` checks the kit as the loader would, and writes nothing if the check fails. In particular it refuses a NaN or infinite number rather than writing a file that cannot be read back, and the error names the field, for example `Invalid kit data: pieces[0].articulations[0].layers[1].gain (piece "Snare") is not a finite number (it is NaN or infinite)`.
 

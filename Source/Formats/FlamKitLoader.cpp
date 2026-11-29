@@ -316,15 +316,44 @@ std::unique_ptr<DrumKit> FlamKitLoader::parseYamlKit(const juce::String& content
 }
 
 namespace {
-    // Quote a scalar so the YAML parser reads it back verbatim. We always
-    // double-quote and escape backslashes, quotes and line breaks; this is safe
-    // for arbitrary strings (names, multi-line descriptions, paths with spaces).
+    // Characters YAML does not allow raw in a document (outside its printable set), plus the
+    // ones it treats as line breaks or a byte-order mark. They must be written as escapes.
+    bool needsYamlEscape(juce::juce_wchar c)
+    {
+        return c < 0x20 || c == 0x7f
+            || (c >= 0x80 && c <= 0x9f)          // C1 controls, including NEL (0x85)
+            || c == 0x2028 || c == 0x2029        // line and paragraph separators
+            || c == 0xfeff || c == 0xfffe || c == 0xffff;
+    }
+
+    bool isSurrogate(juce::juce_wchar c) { return c >= 0xd800 && c <= 0xdfff; }
+
+    // Quote a scalar so the YAML parser reads it back verbatim: double-quoted, with
+    // backslashes, quotes and every non-printable character escaped. Safe for arbitrary
+    // strings (names, multi-line descriptions, paths with spaces).
     juce::String yamlQuote(const juce::String& s)
     {
-        juce::String out = s;
-        out = out.replace("\\", "\\\\").replace("\"", "\\\"")
-                 .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
-        return "\"" + out + "\"";
+        juce::String out("\"");
+        for (auto p = s.getCharPointer(); !p.isEmpty();)
+        {
+            const auto c = p.getAndAdvance();
+            switch (c)
+            {
+                case '\\': out << "\\\\"; break;
+                case '"':  out << "\\\""; break;
+                case '\n': out << "\\n";  break;
+                case '\r': out << "\\r";  break;
+                case '\t': out << "\\t";  break;
+                default:
+                    if (needsYamlEscape(c))
+                        out << "\\u" << juce::String::toHexString((int) c).paddedLeft('0', 4).toUpperCase();
+                    else if (isSurrogate(c))
+                        out << (juce::juce_wchar) 0xfffd;   // not a character; no YAML spelling exists
+                    else
+                        out << c;
+            }
+        }
+        return out << "\"";
     }
 
     // Shortest decimal (6-9 significant digits) that reads back as the same float.
