@@ -68,8 +68,10 @@ KitVariant makeVariant (int rate, const char* depth, bool native)
 /** A temporary kits root plus a staging area for test archives. */
 struct TempRoot
 {
+    // A UUID, not getNonexistentChildFile(): ctest -j runs each test case in its
+    // own process, and two of them could pick the same "nonexistent" name.
     juce::File dir = juce::File::getSpecialLocation (juce::File::tempDirectory)
-                         .getNonexistentChildFile ("flam-repo-test", "");
+                         .getChildFile ("flam-repo-test-" + juce::Uuid().toString());
     TempRoot()  { dir.createDirectory(); }
     ~TempRoot() { dir.deleteRecursively(); }
     juce::File kits() const  { return dir.getChildFile ("kits"); }
