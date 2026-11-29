@@ -337,7 +337,13 @@ juce::String FlamKitLoader::pathForKitFile(const juce::File& file, const juce::F
 
     // Inside the kit folder: relative, '/'-separated, so the folder can move between machines and OSes.
     if (file.isAChildOf(kitDirectory))
-        return file.getRelativePathFrom(kitDirectory).replaceCharacter('\\', '/');
+    {
+        const auto relative = file.getRelativePathFrom(kitDirectory).replaceCharacter('\\', '/');
+
+        // On macOS and Linux a leading '~' reads back as a home directory ("~/x", "~user/x"),
+        // so a folder or file named "~takes" is written "./~takes/...", which stays relative.
+        return relative.startsWithChar('~') ? "./" + relative : relative;
+    }
 
     // Outside it: a relative "../" path would break as soon as the kit folder is moved or
     // zipped on its own, so keep the file loadable where it is and report it to the caller.
@@ -448,6 +454,9 @@ bool FlamKitLoader::validateKit(const DrumKit& kit)
 juce::File FlamKitLoader::resolveRelativePath(const juce::File& kitFile, const juce::String& relativePath)
 {
     // Absolute paths (older FlamForge exports) still load, on the machine that wrote them.
+    // JUCE also counts a leading '~' as absolute on macOS and Linux (a home directory).
+    // A "./" prefix is never absolute, which is how saveKit writes relative paths that
+    // begin with '~'; getChildFile() strips it.
     if (juce::File::isAbsolutePath(relativePath))
     {
         return juce::File(relativePath);

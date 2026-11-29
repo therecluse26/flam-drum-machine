@@ -67,6 +67,27 @@ juce::StringArray sampleFileValues(const juce::File& kitFile)
     return values;
 }
 
+// A valid one-piece kit with one layer per file.
+DrumKit makeOnePieceKit(const std::vector<juce::File>& samples)
+{
+    DrumKit kit;
+    kit.name = "Test Kit";
+    DrumPiece piece;
+    piece.name = "Kick";
+    piece.midiNote = 36;
+    Articulation art;
+    art.name = "Center";
+    for (const auto& file : samples)
+    {
+        SampleLayer layer;
+        layer.sampleFile = file;
+        art.layers.push_back(layer);
+    }
+    piece.articulations.push_back(art);
+    kit.pieces.push_back(piece);
+    return kit;
+}
+
 } // namespace
 
 class KitPortabilityTest : public juce::UnitTest
@@ -81,6 +102,7 @@ public:
         testLegacyAbsolutePathsLoad();
         testFileOutsideKitStaysLoadableAndIsReported();
         testFlamForgeExportIsSelfContained();
+        testPathsStartingWithTildeStayRelative();
     }
 
 private:
@@ -356,6 +378,69 @@ private:
                     for (const auto& layer : art.layers)
                         expect(layer.sampleFile.existsAsFile(), "missing: " + layer.sampleFile.getFullPathName());
             expect(kit->channelNames == std::vector<juce::String> { "Close", "Room" }, "channel labels");
+        }
+
+        scratch.deleteRecursively();
+    }
+
+    void testPathsStartingWithTildeStayRelative()
+    {
+        beginTest("Relative paths starting with '~' are saved with ./ and reload after a move");
+
+        // getChildFile() itself reads a leading '~' as a home directory, hence "./" here too.
+        auto scratch = makeScratchDir("flamkit_tilde");
+        const auto kitDir = scratch.getChildFile("Kit");
+        const auto inFolder = kitDir.getChildFile("./~takes/kick.wav");
+        const auto atRoot = kitDir.getChildFile("./~kick.wav");
+        expect(writeTestWav(inFolder));
+        expect(writeTestWav(atRoot));
+
+        const auto kitFile = kitDir.getChildFile("flamkit.yaml");
+        FlamKitLoader loader;
+        expect(loader.saveKit(makeOnePieceKit({ inFolder, atRoot }), kitFile), loader.getLastError());
+        expect(loader.getNonPortablePaths().isEmpty());
+        juce::StringArray expected;
+        expected.add("./~takes/kick.wav");
+        expected.add("./~kick.wav");
+        expect(sampleFileValues(kitFile) == expected, sampleFileValues(kitFile).joinIntoString(", "));
+
+        const auto movedDir = scratch.getChildFile("Moved Kit");
+        expect(kitDir.moveFileTo(movedDir));
+
+        auto loaded = loader.loadKit(movedDir.getChildFile("flamkit.yaml"));
+        expect(loaded != nullptr, loader.getLastError());
+        if (loaded)
+        {
+            const auto& layers = loaded->pieces[0].articulations[0].layers;
+            expect(layers[0].sampleFile == movedDir.getChildFile("./~takes/kick.wav"), layers[0].sampleFile.getFullPathName());
+            expect(layers[1].sampleFile == movedDir.getChildFile("./~kick.wav"), layers[1].sampleFile.getFullPathName());
+            for (const auto& layer : layers)
+                expect(layer.sampleFile.existsAsFile(), layer.sampleFile.getFullPathName());
+        }
+
+        // Hand-written spellings: Windows ".\" and, on macOS/Linux, a genuine home-directory path.
+        movedDir.getChildFile("flamkit.yaml").replaceWithText(
+            "name: \"Tilde Kit\"\n"
+            "pieces:\n"
+            "  - name: \"Kick\"\n"
+            "    midiNote: 36\n"
+            "    articulations:\n"
+            "      - name: \"Center\"\n"
+            "        layers:\n"
+            "          - sampleFile: '.\\~takes\\kick.wav'\n"
+            "          - sampleFile: \"~/flamkit_home_probe.wav\"\n");
+        loaded = loader.loadKit(movedDir.getChildFile("flamkit.yaml"));
+        expect(loaded != nullptr, loader.getLastError());
+        if (loaded)
+        {
+            const auto& layers = loaded->pieces[0].articulations[0].layers;
+            expect(layers[0].sampleFile == movedDir.getChildFile("./~takes/kick.wav"), layers[0].sampleFile.getFullPathName());
+            if (juce::File::getSeparatorChar() == '/')
+            {
+                const auto home = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+                expect(layers[1].sampleFile == home.getChildFile("flamkit_home_probe.wav"),
+                       layers[1].sampleFile.getFullPathName());
+            }
         }
 
         scratch.deleteRecursively();

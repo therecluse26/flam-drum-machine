@@ -152,11 +152,12 @@ Each layer is one audio file. Velocity layers and round robins are both written 
 `sampleFile` and `coverImage` use the same rules.
 
 - **Relative paths** are resolved against the folder that contains the kit file. Either `/` or `\` separates components, whichever OS wrote the kit, so file and folder names cannot contain `\`. In a double-quoted YAML string a backslash must be doubled (`"Samples\\Kick\\a.wav"`). Prefer `/`.
-- `..` is accepted, but a kit that points outside its own folder is no longer self-contained.
+- A leading `./` (or `.\`) is allowed and ignored. `..` is accepted, but a kit that points outside its own folder is no longer self-contained.
+- On macOS and Linux a path that begins with `~` is a home directory (`~/Samples/a.wav`, `~user/Samples/a.wav`), not a relative path. A relative path whose first folder or file name starts with `~` must be written with a leading `./`, as in `./~takes/kick.wav`.
 - **Absolute paths** load, because older FlamForge exports wrote them. They only work on the OS and machine that wrote them. A Windows `C:\...` path read on Linux or macOS is treated as relative and the file is not found.
 - Match the case of file names exactly. Linux file systems are case-sensitive.
 
-**What `FlamKitLoader::saveKit` writes.** Each sample or cover file inside the kit file's folder tree is written relative to that folder, with `/` separators, so the folder can be moved, zipped or shared. A file outside the tree is written as its absolute native path, so the kit still loads on this machine, and the file is listed in `FlamKitLoader::getNonPortablePaths()` until the next `saveKit` call. saveKit never writes `../` paths, because they break as soon as the kit folder is moved on its own. FlamForge's exporter copies these files into `ExportResult::nonPortablePaths` and adds a warning to its message. FlamForge itself writes every sample under `<kit>/Samples/`, so its exports are always portable.
+**What `FlamKitLoader::saveKit` writes.** Each sample or cover file inside the kit file's folder tree is written relative to that folder, with `/` separators and a leading `./` when the path starts with `~`, so the folder can be moved, zipped or shared. A file outside the tree is written as its absolute native path, so the kit still loads on this machine, and the file is listed in `FlamKitLoader::getNonPortablePaths()` until the next `saveKit` call. saveKit never writes `../` paths, because they break as soon as the kit folder is moved on its own. FlamForge's exporter copies these files into `ExportResult::nonPortablePaths` and adds a warning to its message. FlamForge itself writes every sample under `<kit>/Samples/`, so its exports are always portable.
 
 ---
 
