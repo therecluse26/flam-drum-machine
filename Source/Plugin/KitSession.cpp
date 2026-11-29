@@ -4,12 +4,12 @@
 
 #include "KitSession.h"
 #include "../Formats/FlamKitLoader.h"
+#include "../Repository/KitIndex.h"
+#include <algorithm>
 
 namespace flam {
 
 namespace {
-
-const juce::String kKitFileName = "flamkit.yaml";
 
 juce::File fileFromPath(const juce::String& path)
 {
@@ -60,6 +60,18 @@ juce::ValueTree KitReference::toValueTree() const
     tree.setProperty("path", path, nullptr);
     tree.setProperty("name", name, nullptr);
     tree.setProperty("dirName", dirName, nullptr);
+
+    // Additive: builds without variant support ignore these, and a kit that is not an installed
+    // variant writes exactly the three properties above, as before.
+    if (isVariant())
+    {
+        tree.setProperty("kitId", kitId, nullptr);
+        tree.setProperty("depth", depth, nullptr);
+        if (sampleRate > 0)
+            tree.setProperty("sampleRate", sampleRate, nullptr);
+        if (sessionSampleRate > 0)
+            tree.setProperty("sessionSampleRate", sessionSampleRate, nullptr);
+    }
     return tree;
 }
 
@@ -71,6 +83,14 @@ KitReference KitReference::fromValueTree(const juce::ValueTree& tree)
         ref.path = tree.getProperty("path").toString();
         ref.name = tree.getProperty("name").toString();
         ref.dirName = tree.getProperty("dirName").toString();
+
+        ref.kitId = tree.getProperty("kitId").toString();
+        if (ref.isVariant())
+        {
+            ref.depth = tree.getProperty("depth").toString();
+            ref.sampleRate = juce::jmax(0, static_cast<int>(tree.getProperty("sampleRate", 0)));
+            ref.sessionSampleRate = juce::jmax(0, static_cast<int>(tree.getProperty("sessionSampleRate", 0)));
+        }
     }
     return ref;
 }
@@ -101,21 +121,70 @@ juce::File findKit(const KitReference& reference, const juce::Array<juce::File>&
         return matchesIdentity(candidate, reference);
     };
 
+    // The kits below each root, plain kit directories and repository installs alike (an
+    // install keeps its kit one level down, in the archive's folder).
+    std::vector<juce::Array<juce::File>> candidates;
+    for (const auto& root : roots)
+        candidates.push_back(kitindex::kitFilesBelow(root));
+
     // 1. Same directory name under a known root (the common "moved the kits folder" case).
     if (reference.dirName.isNotEmpty())
-        for (const auto& root : roots)
-            if (auto candidate = root.getChildFile(reference.dirName).getChildFile(kKitFileName);
-                tryCandidate(candidate))
-                return candidate;
+        for (const auto& kits : candidates)
+            for (const auto& candidate : kits)
+                if (candidate.getParentDirectory().getFileName() == reference.dirName && tryCandidate(candidate))
+                    return candidate;
 
     // 2. Kit directory renamed: match on the kit name alone.
     if (reference.name.isNotEmpty())
-        for (const auto& root : roots)
-            for (const auto& dir : root.findChildFiles(juce::File::findDirectories, false))
-                if (auto candidate = dir.getChildFile(kKitFileName); tryCandidate(candidate))
+        for (const auto& kits : candidates)
+            for (const auto& candidate : kits)
+                if (tryCandidate(candidate))
                     return candidate;
 
     return {};
+}
+
+// ============================================================================
+// Mixer state
+
+juce::ValueTree matchChannelsToLayout(const juce::ValueTree& mixerState, const std::vector<juce::String>& layout)
+{
+    static const juce::Identifier channelType("Channel"), nameId("name"), indexId("index");
+
+    auto namedAndUnique = [](const juce::StringArray& names) {
+        for (int i = 0; i < names.size(); ++i)
+            if (names[i].isEmpty() || names.indexOf(names[i]) != i)
+                return false;
+        return !names.isEmpty();
+    };
+
+    juce::StringArray target;
+    for (const auto& name : layout)
+        target.add(name);
+
+    juce::StringArray saved;
+    for (const auto& child : mixerState)
+        if (child.hasType(channelType))
+            saved.add(child[nameId].toString());
+
+    const bool byName = namedAndUnique(saved) && namedAndUnique(target)
+                     && std::any_of(saved.begin(), saved.end(), [&](const juce::String& n) { return target.contains(n); });
+    if (!byName)
+        return mixerState;
+
+    auto matched = mixerState.createCopy();
+    for (int i = matched.getNumChildren(); --i >= 0;)
+    {
+        auto child = matched.getChild(i);
+        if (!child.hasType(channelType))
+            continue;
+
+        if (const int index = target.indexOf(child[nameId].toString()); index >= 0)
+            child.setProperty(indexId, index, nullptr);
+        else
+            matched.removeChild(i, nullptr);
+    }
+    return matched;
 }
 
 KitLocations KitLocations::fromSettings()

@@ -7,6 +7,7 @@
 #include "../Formats/FlamKitLoader.h"
 #include "../Repository/RepositoryManager.h"
 #include "../UI/RepoSourcesComponent.h"
+#include <algorithm>
 #include <thread>
 #include <cmath>
 
@@ -306,31 +307,37 @@ private:
 // ── RemoteKitTileComponent ─────────────────────────────────────────────────────
 // One card in the Browse tab: cover art, metadata, license badge, and a
 // download button (replaced by a ProgressBar while in progress).  An
-// "Installed" overlay badge appears when the kit is already on disk.
+// "Installed" overlay badge appears when the kit is already on disk, naming the
+// installed sample rates; when none of them is the session's, the button offers
+// the session-rate variant instead.
 class RemoteKitTileComponent : public juce::Component
 {
 public:
-    RemoteKitTileComponent (const KitIndexEntry& entry,
-                             std::function<void(juce::String)> onDownload)
+    // rate <= 0: the manager's preferred (session) rate. Otherwise that exact variant.
+    using DownloadFn = std::function<void (const juce::String& kitId, int rate, const juce::String& depth)>;
+
+    RemoteKitTileComponent (const KitIndexEntry& entry, DownloadFn onDownload,
+                            double sessionRate, const juce::String& sessionDepth)
         : entry_ (entry)
         , downloadCallback_ (std::move (onDownload))
+        , sessionRate_ (sessionRate)
+        , sessionDepth_ (sessionDepth)
         , progressBar_ (progressValue_)   // ProgressBar keeps a double& — progressValue_
     {                                     // must be declared before progressBar_ in the class.
-        downloadButton_.setButtonText ("Download");
-        downloadButton_.setEnabled (entry_.license.isNotEmpty() && !entry_.isInstalled);
-        downloadButton_.setTooltip (entry_.license.isNotEmpty()
-                                    ? "License: " + entry_.license
-                                    : "No license info — download disabled");
         downloadButton_.onClick = [this]
         {
-            if (downloadCallback_)
-                downloadCallback_ (entry_.id);
+            if (! downloadCallback_)
+                return;
+            if (const auto* v = upgradeVariant())
+                downloadCallback_ (entry_.id, v->sampleRate, v->depth);
+            else
+                downloadCallback_ (entry_.id, 0, {});
         };
-        downloadButton_.setVisible (!entry_.isInstalled);
         addAndMakeVisible (downloadButton_);
 
         progressBar_.setVisible (false);
         addAndMakeVisible (progressBar_);
+        updateButton();
     }
 
     void setDownloadProgress (float progress)
@@ -341,11 +348,14 @@ public:
         repaint();
     }
 
-    void markInstalled()
+    // After a download: the manager's entry, with the installed flags it now has.
+    void markInstalled (const KitIndexEntry& updated)
     {
+        if (updated.id == entry_.id)
+            entry_ = updated;
         entry_.isInstalled = true;
-        downloadButton_.setVisible (false);
         progressBar_.setVisible (false);
+        updateButton();
         repaint();
     }
 
@@ -448,17 +458,20 @@ public:
             }
         }
 
-        // "Installed" badge — top-right corner of the card
+        // "Installed" badge — top-right corner of the card, naming the installed rates
         if (entry_.isInstalled)
         {
-            constexpr float bw = 80.0f, bh = 20.0f;
+            const auto rates = installedRates();
+            const auto label = rates.isEmpty() ? juce::String ("Installed") : rates;
+            const float bw = std::min (bounds.getWidth() - 8.0f, (float) label.length() * 7.0f + 30.0f);
+            constexpr float bh = 20.0f;
             auto badge = juce::Rectangle<float> (bounds.getRight() - bw - 4.0f,
                                                   bounds.getY() + 4.0f, bw, bh);
             g.setColour (juce::Colour (FlamColors::AccentGreen).withAlpha (0.9f));
             g.fillRoundedRectangle (badge, 5.0f);
             g.setColour (juce::Colours::white);
             g.setFont (FlamType::captionBold());
-            g.drawText (juce::String (juce::CharPointer_UTF8 ("\xe2\x9c\x93  Installed")), badge, juce::Justification::centred);
+            g.drawText (juce::String (juce::CharPointer_UTF8 ("\xe2\x9c\x93  ")) + label, badge, juce::Justification::centred);
         }
     }
 
@@ -473,6 +486,52 @@ public:
     void mouseExit  (const juce::MouseEvent&) override { isMouseOver_ = false; repaint(); }
 
 private:
+    // The index variant at the session rate to offer when the kit is installed only at others.
+    const KitVariant* upgradeVariant() const
+    {
+        const int i = kitindex::sessionRateUpgrade (entry_, sessionRate_, sessionDepth_);
+        return i >= 0 ? &entry_.variants[(size_t) i] : nullptr;
+    }
+
+    // "44.1 kHz", "44.1 / 48 kHz"; empty for a pre-variant install (rate unknown).
+    juce::String installedRates() const
+    {
+        std::vector<int> rates;
+        for (const auto& v : entry_.variants)
+            if (v.isInstalled && ! v.isLegacy && v.sampleRate > 0
+                && std::find (rates.begin(), rates.end(), v.sampleRate) == rates.end())
+                rates.push_back (v.sampleRate);
+        std::sort (rates.begin(), rates.end());
+
+        juce::StringArray parts;
+        for (const int r : rates)
+            parts.add (kitindex::formatSampleRate (r).upToFirstOccurrenceOf (" kHz", false, false));
+        return parts.isEmpty() ? juce::String() : parts.joinIntoString (" / ") + " kHz";
+    }
+
+    void updateButton()
+    {
+        const auto* upgrade = upgradeVariant();
+        const bool canDownload = entry_.license.isNotEmpty();
+
+        if (upgrade != nullptr)
+        {
+            downloadButton_.setButtonText ("Get " + kitindex::formatSampleRate (upgrade->sampleRate));
+            downloadButton_.setTooltip ("Installed at " + installedRates() + "; this session runs at "
+                                        + kitindex::formatSampleRate (kitindex::toWholeHz (sessionRate_))
+                                        + ". The session switches to it once it is installed.");
+        }
+        else
+        {
+            downloadButton_.setButtonText ("Download");
+            downloadButton_.setTooltip (canDownload ? "License: " + entry_.license
+                                                    : "No license info — download disabled");
+        }
+
+        downloadButton_.setEnabled (canDownload);
+        downloadButton_.setVisible (! entry_.isInstalled || upgrade != nullptr);
+    }
+
     static juce::Colour licenseBadgeColour (const juce::String& license) noexcept
     {
         const auto l = license.toUpperCase();
@@ -484,7 +543,9 @@ private:
     }
 
     KitIndexEntry                     entry_;
-    std::function<void(juce::String)> downloadCallback_;
+    DownloadFn                        downloadCallback_;
+    double                            sessionRate_ {0.0};
+    juce::String                      sessionDepth_;
     juce::Image                       coverImage_;
     double                            progressValue_ {0.0}; // declared before progressBar_
     juce::ProgressBar                 progressBar_;
@@ -502,9 +563,11 @@ class BrowseTabContent : public juce::Component,
 {
 public:
     BrowseTabContent (RepositoryManager& mgr,
-                      std::function<void(juce::File)> onKitInstalled)
+                      std::function<void(juce::File)> onKitInstalled,
+                      std::function<KitSnapshot()> session)
         : repoManager_ (mgr)
         , kitInstalledCallback_ (std::move (onKitInstalled))
+        , session_ (std::move (session))
     {
         statusLabel_.setFont (FlamType::label());
         statusLabel_.setColour (juce::Label::textColourId, juce::Colour (FlamColors::TextSecondary));
@@ -561,9 +624,14 @@ public:
 
     void kitDownloadComplete (const juce::String& kitId, const juce::File& kitYaml) override
     {
+        KitIndexEntry updated;   // the manager has marked the downloaded variant installed
+        for (const auto& k : repoManager_.getKits())
+            if (k.id == kitId)
+                updated = k;
+
         for (auto* t : tiles_)
             if (t->getKitId() == kitId)
-                t->markInstalled();
+                t->markInstalled (updated);
 
         if (kitInstalledCallback_)
             kitInstalledCallback_ (kitYaml);
@@ -638,10 +706,21 @@ private:
         constexpr int tileW = 200, tileH = 270, pad = 12, cols = 3;
         int row = 0, col = 0;
 
+        // The session's rate (and, for its own kit, its depth) decide what a tile offers.
+        const auto session = session_ ? session_() : KitSnapshot {};
+
         for (const auto& entry : kits)
         {
+            const auto depth = entry.id == session.reference.kitId ? session.reference.depth : juce::String();
             auto* tile = tiles_.add (new RemoteKitTileComponent (entry,
-                [this](const juce::String& id) { repoManager_.downloadKit (id); }));
+                [this](const juce::String& id, int rate, const juce::String& variantDepth)
+                {
+                    if (rate > 0)
+                        repoManager_.downloadKit (id, rate, variantDepth);
+                    else
+                        repoManager_.downloadKit (id);   // at the preferred (session) rate
+                },
+                session.hostSampleRate, depth));
 
             tile->setBounds (col * (tileW + pad) + pad,
                              row * (tileH + pad) + pad,
@@ -660,6 +739,7 @@ private:
 
     RepositoryManager&               repoManager_;
     std::function<void(juce::File)>  kitInstalledCallback_;
+    std::function<KitSnapshot()>     session_;
     juce::Time                       lastRefreshTime_;
     juce::String                     lastFetchError_;
 
@@ -695,7 +775,14 @@ public:
                     editor->addKitToLibrary (yaml);
                     editor->scanForKits();
                     libraryPanel_->refreshKits (editor->getAvailableKits());
-                });
+
+                    // Another rate of the session's kit: the processor switches to it when it
+                    // matches the session rate, and leaves the mixer as it is.
+                    const auto installed = kitindex::findInstallOf (yaml);
+                    if (installed && installed->kitId == editor->audioProcessor.getKitSnapshot().reference.kitId)
+                        editor->audioProcessor.rescanKitVariants();
+                },
+                [editor] { return editor->audioProcessor.getKitSnapshot(); });
 
             sourcesPanel_ = std::make_unique<RepoSourcesComponent> (*repoMgr);
         }
@@ -1008,6 +1095,9 @@ void FlamAudioProcessorEditor::refreshFromProcessor()
             break;
         case KitStatus::Loaded:
             text = snapshot.kit != nullptr ? snapshot.kit->name : kitName;
+            if (snapshot.reference.isVariant() && snapshot.reference.sampleRate > 0)
+                text << juce::String (juce::CharPointer_UTF8 ("  \xc2\xb7  "))
+                     << kitindex::formatSampleRate (snapshot.reference.sampleRate);
             break;
         case KitStatus::Missing:
             text = "Kit missing: " + kitName;
@@ -1019,9 +1109,29 @@ void FlamAudioProcessorEditor::refreshFromProcessor()
             break;
     }
 
+    // Low-key notes in the tooltip: a variant playing at another rate than the session's (only
+    // that rate is installed), and an offline render that went ahead without the kit.
+    juce::String tooltip = snapshot.error.isNotEmpty() ? snapshot.error : snapshot.reference.path;
+    const int sessionRate = kitindex::toWholeHz(snapshot.hostSampleRate);
+    if (snapshot.status == KitStatus::Loaded && snapshot.reference.isVariant() && sessionRate > 0
+        && snapshot.reference.sampleRate > 0 && snapshot.reference.sampleRate != sessionRate)
+        tooltip << "\nInstalled at " << kitindex::formatSampleRate(snapshot.reference.sampleRate)
+                << "; the session runs at " << kitindex::formatSampleRate(sessionRate)
+                << ". The Browse tab offers the " << kitindex::formatSampleRate(sessionRate) << " variant.";
+    if (snapshot.warning.isNotEmpty())
+    {
+        tooltip = snapshot.warning + "\n" + tooltip;
+        if (snapshot.status == KitStatus::Loaded || snapshot.status == KitStatus::Loading)
+            colour = juce::Colour(FlamColors::AccentOrange);
+    }
+
     currentKitLabel.setText(text, juce::dontSendNotification);
     currentKitLabel.setColour(juce::Label::textColourId, colour);
-    currentKitLabel.setTooltip(snapshot.error.isNotEmpty() ? snapshot.error : snapshot.reference.path);
+    currentKitLabel.setTooltip(tooltip);
+
+    // Downloads from the browser fetch the variant the session plays.
+    if (repositoryManager != nullptr && snapshot.hostSampleRate > 0.0)
+        repositoryManager->setPreferredSampleRate(snapshot.hostSampleRate);
 
     // While a kit loads, keep the previous pads and strips; the processor is about to replace them.
     if (snapshot.status == KitStatus::Loading)

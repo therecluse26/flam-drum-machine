@@ -119,8 +119,8 @@ public:
                       const juce::String& preferredDepth = {});
 
     /** Default rate used by downloadKit(kitId). <= 0 = no preference (native).
-        TODO(variant auto-switching): the plugin should set this from the
-        session sample rate once that wiring lands; nothing sets it yet. */
+        The plugin editor sets it to the session (host) sample rate, so a
+        download from the browser fetches the variant the session plays. */
     void   setPreferredSampleRate (double sampleRate) noexcept { preferredSampleRate_.store (sampleRate); }
     double getPreferredSampleRate() const noexcept             { return preferredSampleRate_.load(); }
 

@@ -124,6 +124,7 @@ target_sources(flam-plugin-tests
     PRIVATE
         MixerStateTest.cpp
         PluginStateTest.cpp
+        KitVariantSessionTest.cpp
         ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginProcessor.cpp
         ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginEditor.cpp
         ${CMAKE_SOURCE_DIR}/Source/Plugin/KitSession.cpp

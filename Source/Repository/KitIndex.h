@@ -19,6 +19,7 @@
 
 #include "KitIndexEntry.h"
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 
@@ -453,6 +454,44 @@ inline std::vector<InstalledVariant> scanInstalled (const juce::File& kitsRoot, 
     return out;
 }
 
+/**
+ * The kit files of the kit directories directly below `root`, as a search for a moved kit sees
+ * them: <dir>/flamkit.yaml for a plain kit directory, and for a repository install
+ * (<dir>/<archive folder>/flamkit.yaml, with or without a manifest) the kit file readInstall()
+ * resolves. Directory listings only: sample folders are never walked. Sorted by directory.
+ */
+inline juce::Array<juce::File> kitFilesBelow (const juce::File& root)
+{
+    juce::Array<juce::File> out;
+    if (! root.isDirectory())
+        return out;
+
+    auto dirs = root.findChildFiles (juce::File::findDirectories, false);
+    dirs.sort();
+    for (const auto& dir : dirs)
+    {
+        if (const auto direct = dir.getChildFile ("flamkit.yaml"); direct.existsAsFile())
+        {
+            out.addIfNotAlreadyThere (direct);
+        }
+        else if (dir.getChildFile (kInstallManifestName).existsAsFile())
+        {
+            if (const auto iv = readInstall (dir))
+                out.addIfNotAlreadyThere (iv->kitYaml);
+        }
+        else
+        {
+            // A pre-variant install, or a folder of kits: one level further, no deeper.
+            auto inner = dir.findChildFiles (juce::File::findDirectories, false);
+            inner.sort();
+            for (const auto& sub : inner)
+                if (const auto nested = sub.getChildFile ("flamkit.yaml"); nested.existsAsFile())
+                    out.addIfNotAlreadyThere (nested);
+        }
+    }
+    return out;
+}
+
 /** Is this exact variant installed (its directory holds a matching manifest and kit file)? */
 inline bool isVariantInstalled (const juce::File& kitsRoot, const juce::String& kitId, const KitVariant& v)
 {
@@ -463,6 +502,241 @@ inline bool isVariantInstalled (const juce::File& kitsRoot, const juce::String& 
         return true;   // the pre-variant directory: any kit file there counts, as before
     return iv->hasManifest && iv->kitId == kitId && iv->sampleRate == v.sampleRate
            && iv->depth == v.depth;
+}
+
+// =============================================================================
+// Installed variants at load time (the plugin picks the copy for the session rate)
+// =============================================================================
+
+/** Rounds a host rate to whole Hz; <= 0 (unknown) gives 0. */
+inline int toWholeHz (double sampleRate)
+{
+    return sampleRate > 0.0 ? (int) std::lround (sampleRate) : 0;
+}
+
+/** "44.1 kHz", "48 kHz", "88.2 kHz"; empty for 0. */
+inline juce::String formatSampleRate (int sampleRate)
+{
+    if (sampleRate <= 0)
+        return {};
+    auto text = juce::String (sampleRate / 1000.0, 2);   // "44.10", "22.05", "48.00"
+    while (text.endsWithChar ('0'))
+        text = text.dropLastCharacters (1);
+    if (text.endsWithChar ('.'))
+        text = text.dropLastCharacters (1);
+    return text + " kHz";
+}
+
+/** True for an install whose manifest identifies a variant: a safe kit id, a rate and a safe
+    (or empty) depth. Legacy installs and hand-written folders are not variants. */
+inline bool isVariantInstall (const InstalledVariant& iv)
+{
+    return iv.hasManifest && isSafePathComponent (iv.kitId) && iv.sampleRate > 0
+           && (iv.depth.isEmpty() || isSafePathComponent (iv.depth));
+}
+
+/** Inverse of installDirName() for a variant: "<id>@<rate>[-<depth>]". False for anything
+    else, including the legacy "<id>" form. */
+inline bool parseInstallDirName (const juce::String& name, juce::String& kitId, int& sampleRate,
+                                 juce::String& depth)
+{
+    if (! name.containsChar ('@'))
+        return false;
+    const auto id   = name.upToFirstOccurrenceOf ("@", false, false);
+    const auto key  = name.fromFirstOccurrenceOf ("@", false, false);
+    const auto rate = key.upToFirstOccurrenceOf ("-", false, false);
+    const auto dep  = key.containsChar ('-') ? key.fromFirstOccurrenceOf ("-", false, false) : juce::String();
+    if (! isSafePathComponent (id) || rate.isEmpty() || ! rate.containsOnly ("0123456789")
+        || rate.length() > 7 || (key.containsChar ('-') && ! isSafePathComponent (dep)))
+        return false;
+    const int r = rate.getIntValue();
+    if (r <= 0)
+        return false;
+    kitId = id;
+    sampleRate = r;
+    depth = dep;
+    return true;
+}
+
+/** Kit id and depth of a variant from a saved kit path alone (the file may be gone): the
+    nearest enclosing "<id>@<rate>[-<depth>]" directory. Used for sessions saved before the
+    identity was stored explicitly. */
+inline bool variantIdentityFromPath (const juce::String& path, juce::String& kitId, juce::String& depth)
+{
+    auto parts = juce::StringArray::fromTokens (path.replaceCharacter ('\\', '/'), "/", "");
+    parts.removeEmptyStrings();
+    for (int i = parts.size() - 2; i >= 0; --i)   // skip the file name itself
+    {
+        int rate = 0;
+        if (parseInstallDirName (parts[i], kitId, rate, depth))
+            return true;
+    }
+    return false;
+}
+
+/** The installed variant whose kit file is `kitYaml`: the nearest enclosing directory (at most
+    four levels up) that holds a flamkit-install.json naming this very file. std::nullopt for
+    kits without install metadata (hand-made kits, FlamForge exports, bundled dev kits) and for
+    another kit file that merely sits inside an install. File I/O; not for the audio thread. */
+inline std::optional<InstalledVariant> findInstallOf (const juce::File& kitYaml)
+{
+    if (! kitYaml.existsAsFile())
+        return std::nullopt;
+    auto dir = kitYaml.getParentDirectory();
+    for (int level = 0; level < 4 && dir.isDirectory(); ++level)
+    {
+        if (dir.getChildFile (kInstallManifestName).existsAsFile())
+        {
+            auto iv = readInstall (dir);
+            if (iv && isVariantInstall (*iv) && iv->kitYaml == kitYaml)
+                return iv;
+            return std::nullopt;   // an install, but not this file's: never guess
+        }
+        const auto parent = dir.getParentDirectory();
+        if (parent == dir)
+            break;
+        dir = parent;
+    }
+    return std::nullopt;
+}
+
+/**
+ * Every installed variant of `kitId`, in any depth, below `roots`. A root may be a kits root or
+ * an install directory inside one (its parent is then searched). Duplicates (the same install
+ * reached through two roots) are dropped; the order is root order, then by name.
+ */
+inline std::vector<InstalledVariant> findInstalledVariants (const juce::Array<juce::File>& roots,
+                                                            const juce::String& kitId)
+{
+    std::vector<InstalledVariant> out;
+    if (! isSafePathComponent (kitId))
+        return out;
+
+    juce::Array<juce::File> kitsRoots;
+    for (auto root : roots)
+    {
+        if (! root.isDirectory())
+            continue;
+        if (root.getChildFile (kInstallManifestName).existsAsFile())
+            root = root.getParentDirectory();
+        kitsRoots.addIfNotAlreadyThere (root);
+    }
+
+    for (const auto& root : kitsRoots)
+        for (auto& iv : scanInstalled (root, kitId))
+        {
+            if (! isVariantInstall (iv))
+                continue;
+            const bool seen = std::any_of (out.begin(), out.end(),
+                                           [&] (const InstalledVariant& o) { return o.dir == iv.dir; });
+            if (! seen)
+                out.push_back (std::move (iv));
+        }
+    return out;
+}
+
+/** findInstalledVariants() restricted to exactly `depth`: the copies the plugin may switch
+    between, since lite and full hold different samples. */
+inline std::vector<InstalledVariant> findInstalledVariants (const juce::Array<juce::File>& roots,
+                                                            const juce::String& kitId,
+                                                            const juce::String& depth)
+{
+    auto all = findInstalledVariants (roots, kitId);
+    all.erase (std::remove_if (all.begin(), all.end(),
+                               [&] (const InstalledVariant& v) { return v.depth != depth; }),
+               all.end());
+    return all;
+}
+
+/**
+ * Which of `candidates` (installed copies of one kit in one depth) to play: the one at
+ * `sessionRate`, else the one at `requestedRate` (what was asked for), else a native one, else
+ * the first. Rates <= 0 mean "unknown". Depth is never part of the choice: candidates already
+ * share it, because lite and full hold different samples. Returns -1 for an empty list.
+ */
+inline int chooseInstalledVariant (const std::vector<InstalledVariant>& candidates, int sessionRate,
+                                   int requestedRate)
+{
+    auto find = [&] (auto&& pred) -> int
+    {
+        for (int i = 0; i < (int) candidates.size(); ++i)
+            if (pred (candidates[(size_t) i]))
+                return i;
+        return -1;
+    };
+    if (sessionRate > 0)
+        if (auto i = find ([&] (const InstalledVariant& v) { return v.sampleRate == sessionRate; }); i >= 0)
+            return i;
+    if (requestedRate > 0)
+        if (auto i = find ([&] (const InstalledVariant& v) { return v.sampleRate == requestedRate; }); i >= 0)
+            return i;
+    if (auto i = find ([] (const InstalledVariant& v) { return v.isNative; }); i >= 0)
+        return i;
+    return candidates.empty() ? -1 : 0;
+}
+
+/**
+ * For a kit that is installed, but not at `sessionRate`: the index variant to offer so the
+ * session plays without conversion. It is the variant at that rate in the depth of an installed
+ * copy, `preferredDepth` (the session's) first. Returns -1 when the rate is unknown, nothing is
+ * installed, that depth already has a copy at the rate, or the index lists no such variant.
+ * Reads the isInstalled flags RepositoryManager sets; no I/O.
+ */
+inline int sessionRateUpgrade (const KitIndexEntry& entry, double sessionRate,
+                               const juce::String& preferredDepth = {})
+{
+    const int rate = toWholeHz (sessionRate);
+    if (rate <= 0 || ! entry.isInstalled)
+        return -1;
+
+    auto indexOf = [&] (const juce::String& depth, bool installedOnly) -> int
+    {
+        for (int i = 0; i < (int) entry.variants.size(); ++i)
+        {
+            const auto& v = entry.variants[(size_t) i];
+            if (! v.isLegacy && v.sampleRate == rate && v.depth == depth && v.hasDownload()
+                && (! installedOnly || v.isInstalled))
+                return i;
+        }
+        return -1;
+    };
+
+    juce::StringArray depths;   // depths with an installed (non-legacy) copy, preferred first
+    const auto wanted = preferredDepth.trim().toLowerCase();
+    for (const auto& v : entry.variants)
+        if (v.isInstalled && ! v.isLegacy && (wanted.isEmpty() || v.depth == wanted))
+            depths.addIfNotAlreadyThere (v.depth);
+    if (wanted.isNotEmpty() && depths.isEmpty())   // the session's depth is not installed here
+        for (const auto& v : entry.variants)
+            if (v.isInstalled && ! v.isLegacy)
+                depths.addIfNotAlreadyThere (v.depth);
+
+    if (depths.isEmpty())
+    {
+        // Only a pre-variant copy, whose rate is the kit's native rate when the index says so.
+        if (entry.nativeSampleRate <= 0 || entry.nativeSampleRate == rate)
+            return -1;
+        for (int i = 0; i < (int) entry.variants.size(); ++i)
+        {
+            const auto& v = entry.variants[(size_t) i];
+            if (! v.isLegacy && v.sampleRate == rate && v.hasDownload())
+                return i;
+        }
+        return -1;
+    }
+
+    for (const auto& depth : depths)
+    {
+        if (indexOf (depth, true) >= 0)
+        {
+            if (wanted.isNotEmpty() && depth == wanted)
+                return -1;   // the session's depth is already covered at this rate
+            continue;
+        }
+        if (auto i = indexOf (depth, false); i >= 0)
+            return i;
+    }
+    return -1;
 }
 
 } // namespace flam::kitindex

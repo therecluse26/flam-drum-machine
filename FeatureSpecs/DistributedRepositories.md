@@ -189,11 +189,30 @@ by side. They are related through `kitId` and `nativeSampleRate`. A kit's
 `isInstalled` means that some copy of it is on disk, whether a variant or a
 legacy install. Each `KitVariant::isInstalled` tracks that exact variant.
 
-**Not yet implemented: automatic switching.** When the host's sample rate
-changes, the plugin should load the matching installed variant if there is
-one. The data that needs is `RepositoryManager::getInstalledVariants(id)` (or
-`kitindex::scanInstalled`), matched on `sampleRate`, together with
-`setPreferredSampleRate()` so that `downloadKit(id)` fetches the right rate.
+**Playing the variant that matches the session — implemented.** The plugin
+chooses among the installed variants at load time (`KitLifecycle`,
+`Source/Plugin/`; helpers in `KitIndex.h`: `findInstallOf`,
+`findInstalledVariants`, `chooseInstalledVariant`):
+
+- Loading or restoring an install plays the installed sibling with the same
+  `kitId` and **depth** at the host rate, else the copy asked for. Depth is
+  never switched; a kit without `flamkit-install.json` loads as asked.
+- The session saves `kitId` and `depth` as the kit's identity, plus the rate
+  of the variant at the saved path and the session rate. A session opened
+  where only another rate is installed plays that rate instead of reporting
+  the kit missing, and saving again keeps the identity.
+- Before the first `prepareToPlay()` the saved session rate predicts the host
+  rate; the choice is re-checked once the samples are loaded. A later rate
+  change switches to the matching sibling on the worker thread with the mixer
+  untouched.
+- The editor sets `setPreferredSampleRate()` to the host rate, so
+  `downloadKit(id)` fetches the session's rate. The Browse tab names the
+  installed rates and, when the session rate is not among them, offers that
+  variant (`kitindex::sessionRateUpgrade`); after it installs, the session
+  switches to it (`FlamAudioProcessor::rescanKitVariants()`).
+- The search for a moved kit lists the kits root the same way
+  (`kitindex::kitFilesBelow`): an install's kit is the one its manifest
+  names, one folder below the install directory.
 
 ### Class Structure
 

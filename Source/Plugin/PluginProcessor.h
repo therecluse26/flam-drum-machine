@@ -39,6 +39,11 @@ public:
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
 
+    /** The host's render mode. A non-realtime block may wait for a kit still loading; that
+        wait is skipped when the blocks arrive at real-time pace despite the flag (a host that
+        left it set after a bounce), so a real-time callback does not stall. */
+    void setNonRealtime(bool shouldBeNonRealtime) noexcept override;
+
 #ifndef JucePlugin_PreferredChannelConfigurations
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
 #endif
@@ -88,6 +93,15 @@ public:
         prepareToPlay / setStateInformation / createEditor (tests use this to stay out of the
         user's settings). */
     void setKitLocations(KitLocations locations);
+
+    /** The installed variants of a kit changed (e.g. a download finished). If the session kit
+        is an installed variant not at the host rate, switches to a sibling now installed at
+        that rate; the mixer is untouched. Any non-audio thread; returns without waiting. */
+    void rescanKitVariants();
+
+    /** How long an offline (non-realtime) block waits for a kit still loading before it renders
+        without it and the snapshot carries a warning. Default 120 s; tests shorten it. */
+    void setOfflineKitWaitTimeout(int milliseconds);
 
     /** Implementation of the kit lifecycle (KitLifecycle.h); not part of the editor's API. */
     class KitLifecycle;
