@@ -112,15 +112,15 @@ juce::File makeKitZip (const juce::File& assets, const juce::String& name, const
     return zip;
 }
 
-/** A kit zip of `entries` stored 4 MB samples, big enough that verifying and
-    extracting it take a measurable time. */
-juce::File makeBigKitZip (const juce::File& assets, int entries)
+/** A kit zip of `entries` stored samples (4 MB each by default: big enough that
+    verifying and extracting take a measurable time). */
+juce::File makeBigKitZip (const juce::File& assets, int entries, size_t bytesEach = 4 << 20)
 {
     assets.createDirectory();
     auto yaml = assets.getChildFile ("big-flamkit.yaml");
     yaml.replaceWithText ("name: \"Big Kit\"\npieces: []\n");
     auto wav = assets.getChildFile ("big.wav");
-    juce::MemoryBlock noise (4 << 20);
+    juce::MemoryBlock noise (bytesEach);
     juce::Random (7).fillBitsRandomly (noise.getData(), noise.getSize());
     wav.replaceWithData (noise.getData(), noise.getSize());
 
@@ -136,6 +136,29 @@ juce::File makeBigKitZip (const juce::File& assets, int entries)
     }
     wav.deleteFile();
     return zip;
+}
+
+/** Rewrite the uncompressed size that the central directory of `zip` states for
+    the entries whose names contain `nameFragment`, as a crafted archive would. */
+void patchStatedSize (const juce::File& zip, const juce::String& nameFragment, uint32_t size)
+{
+    juce::MemoryBlock data;
+    REQUIRE (zip.loadFileAsData (data));
+    auto* b = static_cast<uint8_t*> (data.getData());
+    int patched = 0;
+    for (size_t i = 0; i + 46 <= data.getSize(); ++i)
+    {
+        if (b[i] != 'P' || b[i + 1] != 'K' || b[i + 2] != 1 || b[i + 3] != 2)   // central directory header
+            continue;
+        const auto nameLen = (int) (b[i + 28] | (b[i + 29] << 8));
+        if (! juce::String::fromUTF8 (reinterpret_cast<const char*> (b + i + 46), nameLen).contains (nameFragment))
+            continue;
+        for (int k = 0; k < 4; ++k)
+            b[i + 24 + (size_t) k] = (uint8_t) (size >> (8 * k));
+        ++patched;
+    }
+    REQUIRE (patched > 0);
+    REQUIRE (zip.replaceWithData (data.getData(), data.getSize()));
 }
 
 juce::String sha256Of (const juce::File& f)
@@ -459,6 +482,24 @@ TEST_CASE ("installs refuse unverifiable, corrupt, truncated or unsafe archives"
         auto r = install (mgr, entry, v, yaml);
         CHECK (r.failed());
         CHECK (r.getErrorMessage().contains ("over 4 GiB"));
+    }
+    SECTION ("zip bomb: stated unpacked total over the limit")
+    {
+        auto bomb = makeBigKitZip (tmp.assets(), 9, 16);
+        patchStatedSize (bomb, ".wav", 0xFFFFFFF0u);             // 9 x ~4 GiB = ~36 GiB
+        v.downloadUrl = fileUrl (bomb);
+        v.checksumSha256 = sha256Of (bomb);
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("would unpack to"));
+    }
+    SECTION ("zip bomb: an entry that unpacks to more than it states")
+    {
+        patchStatedSize (zip, "a.wav", 1000);                    // really 300000 bytes
+        v.checksumSha256 = sha256Of (zip);
+        auto r = install (mgr, entry, v, yaml);
+        CHECK (r.failed());
+        CHECK (r.getErrorMessage().contains ("unpacks to more than its header states"));
     }
     SECTION ("missing file")
     {

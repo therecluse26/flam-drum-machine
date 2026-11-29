@@ -20,6 +20,9 @@ constexpr float kProgressThreshold = 0.01f;
     support, so no larger archive can be installed (scripts/package_kit.py
     enforces the same ceiling). */
 constexpr int64_t kMaxArchiveBytes = 0xFFFFFFFE;
+/** Most an archive may unpack to: 8x the largest archive, far above what
+    deflated WAV reaches; a zip bomb states (or inflates to) much more. */
+constexpr int64_t kMaxUnpackedBytes = int64_t (32) << 30;
 
 /**
  * Append the body of `url` to `out`. Checks the HTTP status (any 2xx; local
@@ -168,6 +171,7 @@ juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const st
         juce::FileOutputStream out (target);
         if (! out.openedOk())
             return juce::Result::fail ("Cannot write " + target.getFullPathName());
+        int64_t written = 0;
         for (;;)
         {
             if (cancel.load())
@@ -175,12 +179,19 @@ juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const st
             const auto n = in->read (chunk.getData(), kDownloadChunkBytes);
             if (n <= 0)
                 break;
+            // The unpacked-size check trusts the stated sizes, so hold each entry to its own.
+            written += n;
+            if (written > e->uncompressedSize)
+                return juce::Result::fail ("Archive entry " + name + " unpacks to more than its header states; "
+                                           "refusing to install");
             if (! out.write (chunk.getData(), (size_t) n))
                 return juce::Result::fail ("Cannot write " + target.getFullPathName() + " (disk full?)");
         }
         out.flush();
         if (out.getStatus().failed())
             return juce::Result::fail ("Cannot write " + target.getFullPathName() + ": " + out.getStatus().getErrorMessage());
+        if (written != e->uncompressedSize)
+            return juce::Result::fail ("Archive entry " + name + " is truncated or corrupt");
     }
     return juce::Result::ok();
 }
@@ -546,6 +557,19 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         auto r = checkArchiveEntries (zip);
         if (r.failed())
             return r;
+        // Zip-bomb guard on the stated sizes; extractArchive() holds each entry to its own.
+        int64_t unpacked = 0;
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+            unpacked += zip.getEntry (i)->uncompressedSize;
+        if (unpacked > kMaxUnpackedBytes)
+            return juce::Result::fail ("The archive would unpack to " + juce::File::descriptionOfSizeInBytes (unpacked)
+                                       + ", over the " + juce::File::descriptionOfSizeInBytes (kMaxUnpackedBytes)
+                                       + " limit; refusing to install");
+        const auto freeBytes = work.getBytesFreeOnVolume();   // 0 = unknown
+        if (freeBytes > 0 && unpacked > freeBytes)
+            return juce::Result::fail ("Not enough disk space: the kit unpacks to "
+                                       + juce::File::descriptionOfSizeInBytes (unpacked) + " and "
+                                       + juce::File::descriptionOfSizeInBytes (freeBytes) + " is free");
         if (! staging.createDirectory())
             return juce::Result::fail ("Cannot create " + staging.getFullPathName());
         r = extractArchive (zip, staging, cancel);
