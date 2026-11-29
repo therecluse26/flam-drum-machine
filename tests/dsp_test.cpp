@@ -115,7 +115,7 @@ juce::AudioBuffer<float> sine(double rate, double frequency, int frames, int num
 void requireCountingOnLinux()
 {
     // glibc interposing, or the sanitizer allocator's hooks: available in every Linux build.
-    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));
+    REQUIRE(flamtest::allocationCountingAvailable() == flamtest::allocationCountingExpected);
     if (!flamtest::allocationCountingAvailable())
         SKIP("heap-call counting is unavailable on this platform");
 }

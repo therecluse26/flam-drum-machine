@@ -36,8 +36,14 @@ extern "C" int __sanitizer_install_malloc_and_free_hooks(void (*)(const volatile
 
 namespace {
 std::atomic<long long> heapCalls{0};
-// initial-exec TLS: reading it from inside malloc must not itself allocate.
-__attribute__((tls_model("initial-exec"))) thread_local bool counting = false;
+// initial-exec TLS: reading it from inside malloc must not itself allocate. Only the
+// interposing and hook builds read it there, and both are GCC or Clang.
+#if defined(__GNUC__) || defined(__clang__)
+#  define FLAM_TLS_INITIAL_EXEC __attribute__((tls_model("initial-exec")))
+#else
+#  define FLAM_TLS_INITIAL_EXEC
+#endif
+FLAM_TLS_INITIAL_EXEC thread_local bool counting = false;
 
 inline void noteHeapCall() noexcept
 {

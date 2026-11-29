@@ -15,6 +15,14 @@ namespace flamtest {
 /** True when this build counts allocations. */
 bool allocationCountingAvailable() noexcept;
 
+/** Where counting must work: Linux (glibc interposing, or a sanitizer's hooks). Elsewhere the
+    allocation tests skip, and this constant makes a silently lost counter on Linux a failure. */
+#if defined(__linux__)
+inline constexpr bool allocationCountingExpected = true;
+#else
+inline constexpr bool allocationCountingExpected = false;
+#endif
+
 /** Heap calls (allocations and frees) made by threads inside an AudioThreadScope. */
 long long audioThreadHeapCalls() noexcept;
 

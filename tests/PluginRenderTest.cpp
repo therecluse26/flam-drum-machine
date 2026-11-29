@@ -270,7 +270,7 @@ void requireNoAudioThreadHeapCalls(const Render& r)
 {
     // glibc interposing, or the sanitizer allocator's hooks: available in every Linux build,
     // Debug, Release and sanitizers alike.
-    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));
+    REQUIRE(flamtest::allocationCountingAvailable() == flamtest::allocationCountingExpected);
     if (!flamtest::allocationCountingAvailable())
         SKIP("heap-call counting is unavailable on this platform");
 

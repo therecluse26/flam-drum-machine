@@ -677,7 +677,7 @@ TEST_CASE("Realtime underruns play silence but keep the rest of the hit time-ali
 
 TEST_CASE("Heap-call counter sees allocations made inside an audio-thread scope", "[alloc]")
 {
-    REQUIRE(flamtest::allocationCountingAvailable() == (JUCE_LINUX != 0));   // glibc or sanitizer hooks
+    REQUIRE(flamtest::allocationCountingAvailable() == flamtest::allocationCountingExpected);   // glibc or sanitizer hooks
 
     if (!flamtest::allocationCountingAvailable())
     {
