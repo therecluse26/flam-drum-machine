@@ -26,6 +26,8 @@ target_sources(flam-tests
         smoke_test.cpp
         determinism_test.cpp    # FLA-53 / CTEST-2
         GoldenRenderTest.cpp    # FLA-56 / CTEST-5
+        kit_demo_test.cpp       # flam-demo role mapping + sequence generation
+        ${FLAM_DEMO_SOURCES}
         ${FLAM_ENGINE_SOURCES})
 
 target_include_directories(flam-tests PRIVATE ${CMAKE_SOURCE_DIR}/Source)

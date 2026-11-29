@@ -3,6 +3,7 @@
 // See LICENSE in the repository root for full license text.
 
 #include "VoiceManager.h"
+#include <limits>
 #include "SampleVoice.h"
 #include "SampleStreamingManager.h"
 #include "../Formats/FlamKitLoader.h"
@@ -567,8 +568,24 @@ const SampleLayer* VoiceManager::findBestLayer(const DrumPiece* piece,
 
     if (matchingLayers.empty())
     {
-        // If no exact match, return the first layer as fallback
-        return &articulation.layers[0];
+        // No layer covers this velocity: a hole in the kit's ranges, or a humanized
+        // velocity landing between two ranges. Fall back to the layer whose range is
+        // nearest — never blindly to layers[0], which is usually the softest sample.
+        // Every layer sharing that nearest range qualifies, so round-robin still works.
+        auto distanceTo = [velocity](const SampleLayer& layer)
+        {
+            return velocity < layer.velocityMin ? layer.velocityMin - velocity
+                                                : velocity - layer.velocityMax;
+        };
+
+        float nearest = std::numeric_limits<float>::max();
+        for (const auto& layer : articulation.layers)
+            nearest = juce::jmin(nearest, distanceTo(layer));
+
+        constexpr float tolerance = 1.0e-6f;
+        for (const auto& layer : articulation.layers)
+            if (distanceTo(layer) <= nearest + tolerance)
+                matchingLayers.push_back(&layer);
     }
 
     // If only one matching layer, use it directly (no round-robin needed)

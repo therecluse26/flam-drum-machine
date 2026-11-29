@@ -85,6 +85,7 @@ public:
         testChokeGroupSuppressesOlderVoice();
         testRoundRobinAvoidsImmediateRepetition();
         testVoiceStealFadeOutNoContinuity();
+        testUncoveredVelocityPlaysNearestLayer();
     }
 
 private:
@@ -349,6 +350,63 @@ private:
         // After 9 triggers each followed by a render block, manager should be stable.
         expect(vm.getActiveVoiceCount() <= vm.getPolyphony(),
                "Voice count must remain within polyphony cap after round-robin triggers");
+
+        vm.releaseResources();
+    }
+
+    void testUncoveredVelocityPlaysNearestLayer()
+    {
+        beginTest("A velocity no layer covers plays the nearest layer, not the first");
+        VoiceManager vm;
+        vm.seedRNG(42);
+        vm.prepareToPlay(44100.0, 512);
+
+        // Two layers with a hole between them (0.4 .. 0.6). The soft layer is +DC and
+        // the hard layer is -DC, so the sign of the output says which one played.
+        auto makeDcLayer = [](float velocityMin, float velocityMax, float level)
+        {
+            SampleLayer layer;
+            layer.velocityMin = velocityMin;
+            layer.velocityMax = velocityMax;
+            layer.sourceSampleRate = 44100.0;
+            layer.totalSampleLength = 44100;
+            auto preload = std::make_shared<juce::AudioBuffer<float>>(2, 44100);
+            for (int ch = 0; ch < 2; ++ch)
+                juce::FloatVectorOperations::fill(preload->getWritePointer(ch), level, 44100);
+            layer.preloadBuffer = preload;
+            return layer;
+        };
+
+        auto kit = makeSyntheticKit(1);
+        auto& layers = kit->pieces[0].articulations[0].layers;
+        layers.clear();
+        layers.push_back(makeDcLayer(0.0f, 0.4f, 0.5f));
+        layers.push_back(makeDcLayer(0.6f, 1.0f, -0.5f));
+        vm.loadKit(std::move(kit));
+        juce::Thread::sleep(30);
+
+        // Retriggering a note releases its previous voice over 40 ms (SampleVoice::
+        // forceQuickRelease), so measure the 8th block (~90 ms) after each hit, once
+        // only the new voice is sounding.
+        auto outputAfterHit = [&vm](float velocity)
+        {
+            vm.triggerNote(36, velocity, 0);
+            juce::AudioBuffer<float> buf(2, 512);
+            for (int block = 0; block < 8; ++block)
+            {
+                buf.clear();
+                vm.renderNextBlock(buf, 0, 512);
+            }
+            float sum = 0.0f;
+            for (int i = 0; i < 512; ++i)
+                sum += buf.getSample(0, i);
+            return sum;
+        };
+
+        expect(outputAfterHit(0.20f) > 0.0f, "0.20 is inside the soft layer");
+        expect(outputAfterHit(0.90f) < 0.0f, "0.90 is inside the hard layer");
+        expect(outputAfterHit(0.42f) > 0.0f, "0.42 is uncovered and nearest the soft layer");
+        expect(outputAfterHit(0.58f) < 0.0f, "0.58 is uncovered and nearest the hard layer");
 
         vm.releaseResources();
     }

@@ -13,10 +13,11 @@
 4. [Build & Run All Tests](#build--run-all-tests)
 5. [Running Individual Test Layers](#running-individual-test-layers)
 6. [Standalone App — Manual / L5](#standalone-app--manual--l5)
-7. [Golden-File Regeneration](#golden-file-regeneration)
-8. [Sanitizer Build (L4)](#sanitizer-build-l4)
-9. [Pluginval (L3)](#pluginval-l3)
-10. [CI Matrix](#ci-matrix)
+7. [Kit Demo Harness — `flam-demo`](#kit-demo-harness--flam-demo)
+8. [Golden-File Regeneration](#golden-file-regeneration)
+9. [Sanitizer Build (L4)](#sanitizer-build-l4)
+10. [Pluginval (L3)](#pluginval-l3)
+11. [CI Matrix](#ci-matrix)
 
 ---
 
@@ -279,6 +280,45 @@ nix-shell --run "cmake --build build_verify --target FLAM_Standalone -- -j4"
 # Output: [100%] Built target FLAM_Standalone
 # Binary: build_verify/FLAM_artefacts/Debug/Standalone/FLAM (96 MB debug, 12 MB release)
 ```
+
+---
+
+## Kit Demo Harness — `flam-demo`
+
+`flam-demo` auditions and tests a kit without a DAW, a MIDI controller, or the GUI. It reads the kit, works out which piece is the kick, snare, hats, toms and cymbals, and generates a performance that uses all of them.
+
+```bash
+make demo                                  # full demo of the default kit, played live
+make demo KIT=path/to/kit SCENE=grooves    # one scene of another kit
+make demo-render OUT=demo.wav              # offline render to WAV + per-scene stats
+make demo-check KIT=path/to/kit            # lint + per-piece level probe (exit 1 on errors)
+make demo ARGS='--list'                    # role map, kit checks, scene lengths
+```
+
+`KIT` is a `flamkit.yaml` or the folder containing one. Run the binary directly (`build/flam-demo_artefacts/Debug/flam-demo --help`) for every option, including `--bpm`, `--block`, `--gain` and `--stress`.
+
+### Scenes
+
+| Scene | What it plays | What to listen / look for |
+|-------|---------------|---------------------------|
+| `tour` | Every piece, soft / medium / hard | Missing or mis-assigned pieces |
+| `layers` | One hit per velocity layer on the core pieces | Level or tone jumps between layers |
+| `roundrobin` | Eight identical hits at two velocities | Machine-gunning where round-robins are missing |
+| `accents` | Moving accents, ghost notes, flams, a crescendo roll | Dynamic range and ghost-note audibility |
+| `chokes` | Open hi-hat cut by pedal and closed hits | Choke groups that don't choke |
+| `grooves` | Seven grooves with fills (rock, funk, shuffle, toms, four-on-the-floor, double-kick, 6/8) | The kit in musical context; alternates (Kick 2, Crash 2...) rotate in |
+| `tempo` | One groove at 60–240 BPM, an accelerando roll, a blast beat | Behaviour at speed: retrigger artefacts, tails piling up |
+| `stress` | All pieces, three per 32nd note (opt-in: `--stress`) | CPU load and voice stealing |
+
+### Modes
+
+- **Live** (default) runs the engine as the plugin does — 100 ms preload plus disk streaming — so it also exercises the streaming path. It reports device dropouts (xruns) at the end. Pass `--block 64` to test at the low-latency target.
+- **Offline render** (`-o`) loads full samples, like `flam-render`, and is deterministic for a given `--seed`.
+- **Check** (`--check`) strikes each piece alone at velocities 30, 80 and 127 and reports the Main Mix peak and tail length. It fails on missing sample files and silent pieces, and flags pieces that clip or get quieter as velocity rises.
+
+Live and offline runs end with a per-scene table: peak level, peak simultaneous voices, and average / maximum render load (block render time ÷ block duration). Loads from a Debug build are several times higher than Release.
+
+Patterns live in `Source/Demo/KitDemo.cpp` as drum-tab strings (`-` rest, `g` ghost, `s` soft, `x` normal, `X` accent, `f` flam), written against roles rather than MIDI notes; `tests/kit_demo_test.cpp` covers the role mapping and sequence generation.
 
 ---
 

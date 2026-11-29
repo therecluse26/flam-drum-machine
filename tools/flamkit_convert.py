@@ -479,10 +479,15 @@ def parse_sfz(
         if replace_ext:
             sample = str(Path(sample).with_suffix(replace_ext))
 
+        # SFZ ranges are inclusive MIDI integers; FlamKit ranges are 0-1 floats. Put each
+        # boundary half a velocity step outside the range, so that adjacent SFZ ranges
+        # (8|9) share one boundary (8.5/127). Writing lovel/127 and hivel/127 instead
+        # leaves holes: decimal rounding can exclude the boundary velocity itself, and
+        # humanized (non-integer) velocities fall between hivel and the next lovel.
         lovel = int(ops.get("lovel", 0))
         hivel = int(ops.get("hivel", 127))
-        vel_min = lovel / 127.0
-        vel_max = hivel / 127.0
+        vel_min = max(0.0, (lovel - 0.5) / 127.0)
+        vel_max = min(1.0, (hivel + 0.5) / 127.0)
 
         key_str = ops.get("key") or ops.get("pitch_keycenter") or ops.get("lokey") or "60"
         midi_note = _sfz_note(key_str)
