@@ -669,13 +669,16 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     ScopedMessageManager mm;
     TempRoot tmp;
     RepositoryManager mgr (tmp.kits());
+    RepositoryManager otherEditor (tmp.kits());              // a second editor in the same process
     const auto partial = tmp.kits().getChildFile (".partial");
     partial.createDirectory();
     const auto tag = [] { return juce::Uuid().toString(); };
     const auto twoHoursAgo = juce::Time::getCurrentTime() - juce::RelativeTime::hours (2.0);
 
     // A live install in this process, paused mid-download (after its own sweep),
-    // whose download is then made to look stale.
+    // whose download is then made to look stale. Only the test resumes it: if it
+    // could resume itself (a timeout) it would finish and delete its own download,
+    // and the check below would depend on how fast this machine runs the rest.
     auto liveZip = makeKitZip (tmp.assets(), "Live", "Live", "44100");
     KitIndexEntry liveEntry;
     liveEntry.id = "live";
@@ -684,7 +687,7 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     liveV.sizeBytes      = liveZip.getSize();
     liveV.checksumSha256 = sha256Of (liveZip);
     juce::WaitableEvent paused, resume;
-    std::atomic<bool> liveCancel { false };
+    std::atomic<bool> liveCancel { false }, livePaused { false };
     juce::File liveYaml;
     auto liveResult = juce::Result::ok();
     std::thread liveJob ([&]
@@ -695,12 +698,22 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
                                          {
                                              if (! std::exchange (first, false))
                                                  return;
+                                             livePaused = true;
                                              paused.signal();
-                                             resume.wait (10000);
+                                             resume.wait();
                                          },
                                          liveCancel, liveYaml);
+        paused.signal();                                       // wakes the test if it never paused
     });
-    REQUIRE (paused.wait (10000));
+    const auto finishLiveJob = [&]
+    {
+        resume.signal();
+        if (liveJob.joinable())
+            liveJob.join();
+    };
+    const juce::ScopeGuard finishOnExit { [&] { finishLiveJob(); } };   // also when a REQUIRE throws
+    paused.wait();
+    REQUIRE (livePaused.load());
     auto liveFiles = partial.findChildFiles (juce::File::findFiles, false, "live@44100-full-*.zip");
     REQUIRE (liveFiles.size() == 1);
     REQUIRE (liveFiles[0].setLastModificationTime (twoHoursAgo));
@@ -726,7 +739,8 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     auto unknown = partial.getChildFile ("notes.txt");
     REQUIRE (unknown.replaceWithText ("keep"));
 
-    // Any install sweeps first.
+    // Any install sweeps first; this one runs in the other editor, whose sweep
+    // must know the first editor's install is live.
     auto zip = makeKitZip (tmp.assets(), "Kit", "Kit", "44100");
     KitIndexEntry entry;
     entry.id = "k";
@@ -734,13 +748,12 @@ TEST_CASE ("an install sweeps stale work files, puts stranded installs back, kee
     v.downloadUrl    = fileUrl (zip);
     v.checksumSha256 = sha256Of (zip);
     juce::File yaml;
-    auto r = install (mgr, entry, v, yaml);
+    auto r = install (otherEditor, entry, v, yaml);
     INFO (r.getErrorMessage());
     CHECK (r.wasOk());
 
-    CHECK (liveFiles[0].existsAsFile());                      // checked before the live job resumes
-    resume.signal();
-    liveJob.join();
+    CHECK (liveFiles[0].existsAsFile());                      // the live job is still paused here
+    finishLiveJob();
     INFO (liveResult.getErrorMessage());
     CHECK (liveResult.wasOk());                               // its download was left alone
 
