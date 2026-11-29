@@ -9,7 +9,11 @@
 #include <juce_cryptography/juce_cryptography.h>
 #include <juce_graphics/juce_graphics.h>
 #include "KitIndexEntry.h"
+#include "KitIndex.h"
 #include <atomic>
+#include <functional>
+#include <mutex>
+#include <set>
 #include <vector>
 
 namespace flam {
@@ -43,6 +47,9 @@ public:
 
     // -------------------------------------------------------------------------
     RepositoryManager();
+    /** Install kits below `kitsRoot` instead of <userAppData>/FlamKit/kits
+        (tests, portable installs). An empty File means the default. */
+    explicit RepositoryManager (const juce::File& kitsRoot);
     ~RepositoryManager();
 
     void addListener    (Listener* l);
@@ -79,17 +86,63 @@ public:
     /** Returns a snapshot of the merged kit list. Thread-safe. */
     std::vector<KitIndexEntry> getKits() const;
 
+    /**
+     * Replace the kit list with one parsed from an index document already in
+     * memory (offline/local indices and tests). Runs the same installed-state
+     * cross-reference as refreshAllIndices() and returns the parse warnings.
+     * Synchronous; does not notify listeners.
+     */
+    juce::StringArray setIndexFromJson (const juce::String& json, const juce::String& repoName);
+
     // -------------------------------------------------------------------------
     // Download & cover art
     // -------------------------------------------------------------------------
 
     /**
-     * Download, verify (SHA-256), and extract the kit with the given ID.
-     * Fires kitDownloadProgress / kitDownloadComplete / kitDownloadFailed on
-     * the message thread. The kit is extracted to:
-     *   <userAppData>/FlamKit/kits/<id>/
+     * Download, verify (SHA-256, required), and extract the best variant of the
+     * kit for the preferred sample rate set with setPreferredSampleRate() (by
+     * default none, which selects the kit's native-rate variant). Kept for the
+     * existing call sites; see the overload below.
      */
     void downloadKit (const juce::String& kitId);
+
+    /**
+     * Download the variant of `kitId` that best matches `preferredSampleRate`
+     * (exact rate, else the kit's native rate, else the first listed; see
+     * kitindex::selectVariant) and `preferredDepth` ("lite"/"full"; empty =
+     * the publisher's default order). Fires kitDownloadProgress /
+     * kitDownloadComplete / kitDownloadFailed (keyed by kitId) on the message
+     * thread. Installs into <kitsRoot>/<id>@<rate>-<depth>/ (legacy single-
+     * archive entries: <kitsRoot>/<id>/), so variants never overwrite each other.
+     */
+    void downloadKit (const juce::String& kitId, double preferredSampleRate,
+                      const juce::String& preferredDepth = {});
+
+    /** Default rate used by downloadKit(kitId). <= 0 = no preference (native).
+        TODO(variant auto-switching): the plugin should set this from the
+        session sample rate once that wiring lands; nothing sets it yet. */
+    void   setPreferredSampleRate (double sampleRate) noexcept { preferredSampleRate_.store (sampleRate); }
+    double getPreferredSampleRate() const noexcept             { return preferredSampleRate_.load(); }
+
+    /** Every installed variant of a kit, from the install manifests on disk. */
+    std::vector<kitindex::InstalledVariant> getInstalledVariants (const juce::String& kitId) const;
+
+    /** The kits root this manager installs into. */
+    juce::File getKitsRoot() const { return kitsRoot_; }
+
+    /** Progress callback for installVariant(): fraction 0..1 of the bytes downloaded. */
+    using ProgressFn = std::function<void (float)>;
+
+    /**
+     * Blocking core of downloadKit(): fetch (joining split parts), verify the
+     * whole archive's SHA-256 (and size, when stated), reject unsafe archive
+     * entries (absolute paths, "..", symlinks), extract into a staging folder,
+     * write flamkit-install.json, then move it into place. Returns the kit file
+     * in `kitYamlOut`. Call from a background thread only; `cancel` is polled.
+     */
+    juce::Result installVariant (const KitIndexEntry& entry, const KitVariant& variant,
+                                 const ProgressFn& progress, const std::atomic<bool>& cancel,
+                                 juce::File& kitYamlOut) const;
 
     /**
      * Async fetch/cache of cover art for an entry. If the cover is already
@@ -116,16 +169,10 @@ private:
     // -------------------------------------------------------------------------
     // Path helpers
     // -------------------------------------------------------------------------
-    juce::File kitInstallDir  (const juce::String& kitId) const;
+    static juce::File defaultKitsRoot();
     juce::File coverCacheFile (const juce::String& kitId) const;
-    bool       isKitInstalled (const juce::String& kitId) const;
-
-    // -------------------------------------------------------------------------
-    // JSON parsing
-    // -------------------------------------------------------------------------
-    void parseIndexJson (const juce::String& json,
-                        const juce::String& repoName,
-                        std::vector<KitIndexEntry>& out) const;
+    /** Set variant.isInstalled / entry.isInstalled from what is on disk. */
+    void       markInstalled  (std::vector<KitIndexEntry>& kits) const;
 
     // -------------------------------------------------------------------------
     // Listener dispatch (always posted to the message thread)
@@ -141,9 +188,15 @@ private:
     // State
     // -------------------------------------------------------------------------
     juce::StringArray repoUrls_;            // guarded by message-thread access
+    const juce::File  kitsRoot_;
 
     mutable juce::ReadWriteLock kitsLock_;
     std::vector<KitIndexEntry>  kits_;
+
+    std::atomic<double> preferredSampleRate_{0.0};
+
+    std::mutex             inFlightLock_;
+    std::set<juce::String> inFlight_;       // install dir names currently downloading
 
     juce::ListenerList<Listener> listeners_;  // message-thread only
 
