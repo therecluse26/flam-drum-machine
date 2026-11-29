@@ -89,6 +89,11 @@ public:
         user's settings). */
     void setKitLocations(KitLocations locations);
 
+    /** The installed variants of a kit changed (e.g. a download finished). If the session kit
+        is an installed variant not at the host rate, switches to a sibling now installed at
+        that rate; the mixer is untouched. Any non-audio thread; returns without waiting. */
+    void rescanKitVariants();
+
     /** Implementation of the kit lifecycle (KitLifecycle.h); not part of the editor's API. */
     class KitLifecycle;
 

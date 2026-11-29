@@ -179,6 +179,10 @@ void FlamAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     // kit lifecycle; rebuilding it here would wipe the restored mixer settings.
     kitLifecycle->prepareMixer(sampleRate, samplesPerBlock);
 
+    // An installed kit variant follows the session rate: a new rate with a matching sibling
+    // installed switches to it in the background (same kit and depth, mixer untouched).
+    kitLifecycle->setHostSampleRate(sampleRate);
+
     // Main Mix (stereo) + one mono bus per possible mixer channel, so a kit change never
     // needs a reallocation on the audio thread.
     mixerOutputBuffer.setSize(2 + Mixer::maxChannels, samplesPerBlock, false, false, true);
@@ -322,13 +326,21 @@ void FlamAudioProcessor::setKitLocations(KitLocations locations)
     kitLifecycle->setLocations(std::move(locations));
 }
 
+void FlamAudioProcessor::rescanKitVariants()
+{
+    kitLifecycle->rescanVariants();
+}
+
 // ============================================================================
 // State
 //
 // Version 2 (current):
 //   <FlamKitSession version="2">
 //     <FLAM .../>                APVTS parameters (the whole v1 blob)
-//     <Kit path name dirName/>   omitted while the session has no kit choice
+//     <Kit path name dirName/>   omitted while the session has no kit choice. An installed
+//                                repository variant also writes kitId, depth, sampleRate (of the
+//                                variant at path) and sessionSampleRate (host rate when saved).
+//                                Older builds ignore them; states without them still load.
 //     <MixerState .../>          Mixer::getState()
 //   </FlamKitSession>
 // Version 1 (legacy): a bare <FLAM .../> APVTS tree. It restores the parameters, and the kit

@@ -60,6 +60,18 @@ juce::ValueTree KitReference::toValueTree() const
     tree.setProperty("path", path, nullptr);
     tree.setProperty("name", name, nullptr);
     tree.setProperty("dirName", dirName, nullptr);
+
+    // Additive: builds without variant support ignore these, and a kit that is not an installed
+    // variant writes exactly the three properties above, as before.
+    if (isVariant())
+    {
+        tree.setProperty("kitId", kitId, nullptr);
+        tree.setProperty("depth", depth, nullptr);
+        if (sampleRate > 0)
+            tree.setProperty("sampleRate", sampleRate, nullptr);
+        if (sessionSampleRate > 0)
+            tree.setProperty("sessionSampleRate", sessionSampleRate, nullptr);
+    }
     return tree;
 }
 
@@ -71,6 +83,14 @@ KitReference KitReference::fromValueTree(const juce::ValueTree& tree)
         ref.path = tree.getProperty("path").toString();
         ref.name = tree.getProperty("name").toString();
         ref.dirName = tree.getProperty("dirName").toString();
+
+        ref.kitId = tree.getProperty("kitId").toString();
+        if (ref.isVariant())
+        {
+            ref.depth = tree.getProperty("depth").toString();
+            ref.sampleRate = juce::jmax(0, static_cast<int>(tree.getProperty("sampleRate", 0)));
+            ref.sessionSampleRate = juce::jmax(0, static_cast<int>(tree.getProperty("sessionSampleRate", 0)));
+        }
     }
     return ref;
 }

@@ -17,6 +17,11 @@ struct DrumKit;
 /**
  * Identifies the kit a session uses. The absolute path is tried first; the name and directory
  * name let the kit be found again after it moves (see findKit()).
+ *
+ * A kit installed from a repository is one sample-rate variant of a kit (flamkit-install.json).
+ * Its identity is then the kit id plus the sampling depth: the rate is chosen at load time
+ * from what is installed and the host rate, so `path` is just where the last-loaded variant
+ * was. The variant fields are empty / 0 for any other kit and are not written for it.
  */
 struct KitReference
 {
@@ -24,9 +29,21 @@ struct KitReference
     juce::String name;     // kit name from flamkit.yaml (`name:`); may be empty mid-load
     juce::String dirName;  // name of the directory that holds flamkit.yaml
 
+    juce::String kitId;         // installed variant: repository kit id; empty for other kits
+    juce::String depth;         // installed variant: sampling depth ("lite", "full"; may be empty)
+    int sampleRate = 0;         // installed variant: rate of the variant at `path`
+    int sessionSampleRate = 0;  // installed variant: host rate when saved; predicts the variant
+                                // to load when a restore arrives before prepareToPlay. 0 = unknown
+
     static const juce::Identifier treeType;  // "Kit"
 
-    bool isEmpty() const noexcept { return path.isEmpty() && name.isEmpty() && dirName.isEmpty(); }
+    bool isEmpty() const noexcept
+    {
+        return path.isEmpty() && name.isEmpty() && dirName.isEmpty() && kitId.isEmpty();
+    }
+
+    /** True when this refers to an installed repository variant (kitId is known). */
+    bool isVariant() const noexcept { return kitId.isNotEmpty(); }
 
     /** Name for the UI: the kit name, else the directory name, else the path. */
     juce::String getDisplayName() const;
@@ -66,7 +83,8 @@ struct KitSnapshot
     juce::File file;                     // where it was loaded from; empty unless Loaded
     std::shared_ptr<const DrumKit> kit;  // parsed metadata (pads, channels); null unless Loaded
     juce::String error;                  // reason for Missing / Failed
-    juce::uint32 generation = 0;         // increments on every load/restore request
+    juce::uint32 generation = 0;         // increments on every load/restore/variant-switch request
+    double hostSampleRate = 0.0;         // last prepareToPlay() rate; 0 before the first one
 };
 
 /**
