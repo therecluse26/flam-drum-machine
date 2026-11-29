@@ -23,6 +23,8 @@ constexpr int64_t kMaxArchiveBytes = 0xFFFFFFFE;
 /** Most an archive may unpack to: 8x the largest archive, far above what
     deflated WAV reaches; a zip bomb states (or inflates to) much more. */
 constexpr int64_t kMaxUnpackedBytes = int64_t (32) << 30;
+/** Largest cover image fetched; real covers are well under 1 MB. */
+constexpr int64_t kMaxCoverBytes = 8 << 20;
 
 /**
  * Append the body of `url` to `out`. Checks the HTTP status (any 2xx; local
@@ -750,7 +752,12 @@ void RepositoryManager::getCoverImage (const KitIndexEntry& entry)
         auto stream = juceUrl.createInputStream (opts);
         if (!stream) return;
 
-        auto img = juce::ImageFileFormat::loadFrom (*stream);
+        // Read at most kMaxCoverBytes (+1 to detect more) before decoding: the URL
+        // comes from a repository index, which may be hostile.
+        juce::MemoryOutputStream data;
+        if (data.writeFromInputStream (*stream, kMaxCoverBytes + 1) > kMaxCoverBytes || shuttingDown_.load())
+            return;
+        auto img = juce::ImageFileFormat::loadFrom (data.getData(), data.getDataSize());
         if (!img.isValid() || shuttingDown_.load()) return;
 
         // Write PNG to the covers cache directory. A second attempt covers a

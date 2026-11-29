@@ -814,6 +814,30 @@ TEST_CASE ("cover images are cached per image URL, not per kit id", "[repository
     CHECK (tmp.dir.getChildFile ("cache/covers").findChildFiles (juce::File::findFiles, false, "k-*.png").size() == 2);
 }
 
+TEST_CASE ("cover images over 8 MB are not fetched", "[repository]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    RecordingListener events;
+    mgr.addListener (&events);
+
+    // Both decode (the padding is ignored); only the size differs.
+    KitIndexEntry small, big;
+    small.id = "small";
+    big.id   = "big";
+    small.coverImageUrl = fileUrl (writePng (tmp.assets().getChildFile ("small.png"), juce::Colours::red, (8 << 20)));
+    big.coverImageUrl   = fileUrl (writePng (tmp.assets().getChildFile ("big.png"), juce::Colours::red, (8 << 20) + 1));
+    mgr.getCoverImage (small);
+    mgr.getCoverImage (big);
+    events.pump ({}, 2000);                                   // reading 8 MB from disk takes milliseconds
+    mgr.removeListener (&events);
+
+    REQUIRE (events.covers.size() == 1);
+    CHECK (events.covers[0].first == "small");
+    CHECK (tmp.dir.getChildFile ("cache/covers").findChildFiles (juce::File::findFiles, false, "big-*").isEmpty());
+}
+
 TEST_CASE ("a pre-variant install still counts as installed", "[repository][install]")
 {
     ScopedMessageManager mm;
