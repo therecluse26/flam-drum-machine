@@ -10,6 +10,9 @@
 
 #include <juce_cryptography/juce_cryptography.h>
 
+#include <chrono>
+#include <thread>
+
 using namespace flam;
 
 namespace {
@@ -109,7 +112,39 @@ juce::File makeKitZip (const juce::File& assets, const juce::String& name, const
     return zip;
 }
 
-juce::String sha256Of (const juce::File& f) { return juce::SHA256 (f).toHexString(); }
+/** A kit zip of `entries` stored 4 MB samples, big enough that verifying and
+    extracting it take a measurable time. */
+juce::File makeBigKitZip (const juce::File& assets, int entries)
+{
+    assets.createDirectory();
+    auto yaml = assets.getChildFile ("big-flamkit.yaml");
+    yaml.replaceWithText ("name: \"Big Kit\"\npieces: []\n");
+    auto wav = assets.getChildFile ("big.wav");
+    juce::MemoryBlock noise (4 << 20);
+    juce::Random (7).fillBitsRandomly (noise.getData(), noise.getSize());
+    wav.replaceWithData (noise.getData(), noise.getSize());
+
+    juce::ZipFile::Builder builder;
+    builder.addFile (yaml, 6, "Big/flamkit.yaml");
+    for (int i = 0; i < entries; ++i)
+        builder.addFile (wav, 0, "Big/samples/s" + juce::String (i) + ".wav");
+    auto zip = assets.getChildFile ("Big.zip");
+    {
+        juce::FileOutputStream out (zip);
+        REQUIRE (out.openedOk());
+        REQUIRE (builder.writeToStream (out, nullptr));
+    }
+    wav.deleteFile();
+    return zip;
+}
+
+juce::String sha256Of (const juce::File& f)
+{
+    juce::FileInputStream in (f);
+    REQUIRE (in.openedOk());
+    juce::BufferedInputStream buffered (in, 1 << 20);   // juce::SHA256 (File) reads 64 bytes per call
+    return juce::SHA256 (buffered, -1).toHexString();
+}
 
 juce::String fileUrl (const juce::File& f) { return juce::URL (f).toString (false); }
 
@@ -437,6 +472,66 @@ TEST_CASE ("installs refuse unverifiable, corrupt, truncated or unsafe archives"
 
     CHECK_FALSE (tmp.kits().getChildFile ("k@44100-full").exists());
     CHECK (tmp.kits().getChildFile (".partial").findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
+}
+
+TEST_CASE ("cancelling while verifying or extracting stops promptly and leaves nothing behind", "[repository][install]")
+{
+    ScopedMessageManager mm;
+    TempRoot tmp;
+    RepositoryManager mgr (tmp.kits());
+    auto zip = makeBigKitZip (tmp.assets(), 16);              // 64 MB
+
+    KitIndexEntry entry;
+    entry.id = "big";
+    KitVariant v = makeVariant (44100, "full", true);
+    v.downloadUrl    = fileUrl (zip);
+    v.sizeBytes      = zip.getSize();
+    v.checksumSha256 = sha256Of (zip);
+
+    const auto partial = tmp.kits().getChildFile (".partial");
+    const auto now = [] { return juce::Time::getMillisecondCounterHiRes(); };
+    std::atomic<bool> cancel { false };
+    std::atomic<double> cancelledAt { 0.0 };
+    juce::File yaml;
+    auto r = juce::Result::ok();
+
+    SECTION ("during verification")
+    {
+        // The last downloaded chunk sets cancel, so verifying is the step that must notice it.
+        r = mgr.installVariant (entry, v,
+                                [&] (float p)
+                                {
+                                    if (p >= 1.0f && ! cancel.exchange (true))
+                                        cancelledAt = now();
+                                },
+                                cancel, yaml);
+        CHECK (r.getErrorMessage() == "Cancelled while verifying the download");
+    }
+    SECTION ("during extraction")
+    {
+        // Cancel as soon as the first sample lands in the staging folder.
+        std::thread watcher ([&]
+        {
+            while (! cancel.load())
+            {
+                for (const auto& d : partial.findChildFiles (juce::File::findDirectories, false))
+                    if (! d.findChildFiles (juce::File::findFiles, true, "*.wav").isEmpty() && ! cancel.exchange (true))
+                        cancelledAt = now();
+                std::this_thread::sleep_for (std::chrono::milliseconds (1));
+            }
+        });
+        r = mgr.installVariant (entry, v, nullptr, cancel, yaml);
+        cancel = true;                                         // stops the watcher if the install won the race
+        watcher.join();
+        CHECK (r.getErrorMessage() == "Cancelled while extracting the kit");
+    }
+
+    const auto returnedAt = now();
+    CHECK (r.failed());
+    CHECK (cancelledAt.load() > 0.0);
+    CHECK (returnedAt - cancelledAt.load() < 500.0);         // ms; well under verifying + extracting 64 MB
+    CHECK_FALSE (tmp.kits().getChildFile ("big@44100-full").exists());
+    CHECK (partial.findChildFiles (juce::File::findFilesAndDirectories, false).isEmpty());
 }
 
 TEST_CASE ("a pre-variant install still counts as installed", "[repository][install]")

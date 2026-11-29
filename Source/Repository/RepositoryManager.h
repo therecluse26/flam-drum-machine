@@ -138,7 +138,9 @@ public:
      * whole archive's SHA-256 (and size, when stated), reject unsafe archive
      * entries (absolute paths, "..", symlinks), extract into a staging folder,
      * write flamkit-install.json, then move it into place. Returns the kit file
-     * in `kitYamlOut`. Call from a background thread only; `cancel` is polled.
+     * in `kitYamlOut`. Call from a background thread only; `cancel` is polled
+     * while downloading, verifying and extracting, and a cancelled install
+     * leaves the kits root as it was.
      */
     juce::Result installVariant (const KitIndexEntry& entry, const KitVariant& variant,
                                  const ProgressFn& progress, const std::atomic<bool>& cancel,

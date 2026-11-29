@@ -94,6 +94,87 @@ struct ScopedCleanup
     }
 };
 
+const char* const kCancelledVerifying  = "Cancelled while verifying the download";
+const char* const kCancelledExtracting = "Cancelled while extracting the kit";
+
+/** Passes reads through until `cancel` is set, then reports the end of the stream,
+    so a long consumer (SHA-256 over a multi-GB archive) stops at its next read. */
+class CancellableInputStream final : public juce::InputStream
+{
+public:
+    CancellableInputStream (juce::InputStream& source, const std::atomic<bool>& cancel)
+        : source_ (source), cancel_ (cancel) {}
+
+    juce::int64 getTotalLength() override       { return source_.getTotalLength(); }
+    bool isExhausted() override                 { return cancel_.load() || source_.isExhausted(); }
+    int read (void* dest, int n) override       { return cancel_.load() ? 0 : source_.read (dest, n); }
+    juce::int64 getPosition() override          { return source_.getPosition(); }
+    bool setPosition (juce::int64 pos) override { return source_.setPosition (pos); }
+
+private:
+    juce::InputStream& source_;
+    const std::atomic<bool>& cancel_;
+};
+
+/** Hex SHA-256 of `length` bytes of `file` from `offset` (-1 = to the end), or an
+    empty string if the file cannot be read or `cancel` was set part-way. */
+juce::String sha256Of (const juce::File& file, int64_t offset, int64_t length, const std::atomic<bool>& cancel)
+{
+    juce::FileInputStream fis (file);
+    if (! fis.openedOk() || ! fis.setPosition (offset))
+        return {};
+    juce::BufferedInputStream buffered (fis, 1 << 20);   // juce::SHA256 reads 64 bytes at a time
+    CancellableInputStream in (buffered, cancel);
+    const auto hex = juce::SHA256 (in, length).toHexString();
+    return cancel.load() ? juce::String() : hex;
+}
+
+/** Extract an archive that passed checkArchiveEntries() into `dir`, one entry at a
+    time, polling `cancel` between chunks (a single sample can be hundreds of MB). */
+juce::Result extractArchive (juce::ZipFile& zip, const juce::File& dir, const std::atomic<bool>& cancel)
+{
+    juce::HeapBlock<char> chunk (kDownloadChunkBytes);
+    for (int i = 0; i < zip.getNumEntries(); ++i)
+    {
+        const auto* e = zip.getEntry (i);
+        const auto name = e->filename.replaceCharacter ('\\', '/');
+        if (name.isEmpty())
+            continue;
+        const auto target = dir.getChildFile (name);
+        if (! target.isAChildOf (dir))
+            return juce::Result::fail ("Archive entry " + name + " is outside the install directory");
+        if (name.endsWithChar ('/'))
+        {
+            if (! target.createDirectory())
+                return juce::Result::fail ("Cannot create " + target.getFullPathName());
+            continue;
+        }
+
+        std::unique_ptr<juce::InputStream> in (zip.createStreamForEntry (i));
+        if (in == nullptr)
+            return juce::Result::fail ("Cannot read archive entry " + name);
+        if (! target.getParentDirectory().createDirectory() || (target.exists() && ! target.deleteFile()))
+            return juce::Result::fail ("Cannot write " + target.getFullPathName());
+        juce::FileOutputStream out (target);
+        if (! out.openedOk())
+            return juce::Result::fail ("Cannot write " + target.getFullPathName());
+        for (;;)
+        {
+            if (cancel.load())
+                return juce::Result::fail (kCancelledExtracting);
+            const auto n = in->read (chunk.getData(), kDownloadChunkBytes);
+            if (n <= 0)
+                break;
+            if (! out.write (chunk.getData(), (size_t) n))
+                return juce::Result::fail ("Cannot write " + target.getFullPathName() + " (disk full?)");
+        }
+        out.flush();
+        if (out.getStatus().failed())
+            return juce::Result::fail ("Cannot write " + target.getFullPathName() + ": " + out.getStatus().getErrorMessage());
+    }
+    return juce::Result::ok();
+}
+
 } // namespace
 
 // =============================================================================
@@ -414,33 +495,33 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
         if (out.getStatus().failed())
             return juce::Result::fail ("Cannot write the download to disk: " + out.getStatus().getErrorMessage());
     }
-    if (cancel.load())
-        return juce::Result::fail ("Download cancelled");
 
     if (variant.sizeBytes > 0 && archive.getSize() != variant.sizeBytes)
         return juce::Result::fail ("Download size mismatch: expected " + juce::String (variant.sizeBytes)
                                    + " bytes, got " + juce::String (archive.getSize()));
 
-    // ---- SHA-256 verification (mandatory) ----
-    if (juce::SHA256 (archive).toHexString() != variant.checksumSha256)
+    // ---- SHA-256 verification (mandatory; polls cancel, as hashing GBs takes a while) ----
+    if (sha256Of (archive, 0, -1, cancel) != variant.checksumSha256)
     {
+        if (cancel.load())
+            return juce::Result::fail (kCancelledVerifying);
         juce::String which;
         if (parts.size() > 1)
         {
             // Name the corrupt part(s) when the index lists per-part checksums.
-            juce::FileInputStream fis (archive);
             int64_t offset = 0;
-            for (size_t i = 0; i < parts.size() && fis.openedOk(); ++i)
+            for (size_t i = 0; i < parts.size(); ++i)
             {
                 const auto& p = parts[i];
                 if (p.sizeBytes <= 0)
                     break;
-                fis.setPosition (offset);
                 if (isSha256Hex (p.checksumSha256)
-                    && juce::SHA256 (fis, p.sizeBytes).toHexString() != p.checksumSha256)
+                    && sha256Of (archive, offset, p.sizeBytes, cancel) != p.checksumSha256)
                     which << " (part " << juce::String ((int) i + 1) << " of " << juce::String ((int) parts.size()) << ")";
                 offset += p.sizeBytes;
             }
+            if (cancel.load())
+                return juce::Result::fail (kCancelledVerifying);
         }
         return juce::Result::fail ("SHA-256 mismatch: the download may be corrupt" + which);
     }
@@ -453,9 +534,10 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
             return r;
         if (! staging.createDirectory())
             return juce::Result::fail ("Cannot create " + staging.getFullPathName());
-        r = zip.uncompressTo (staging, true);
+        r = extractArchive (zip, staging, cancel);
         if (r.failed())
-            return juce::Result::fail ("ZIP extraction failed: " + r.getErrorMessage());
+            return r.getErrorMessage() == kCancelledExtracting
+                       ? r : juce::Result::fail ("ZIP extraction failed: " + r.getErrorMessage());
     }
     archive.deleteFile();
 
@@ -478,6 +560,8 @@ juce::Result RepositoryManager::installVariant (const KitIndexEntry& entry, cons
     iv.repoName         = entry.repoName;
     if (! staging.getChildFile (kInstallManifestName).replaceWithText (juce::JSON::toString (toVar (iv))))
         return juce::Result::fail ("Cannot write " + juce::String (kInstallManifestName));
+    if (cancel.load())   // last point at which a cancel leaves the disk as it was
+        return juce::Result::fail (kCancelledExtracting);
 
     const auto finalDir = kitsRoot_.getChildFile (dirName);
     const auto previous = work.getChildFile (dirName + "-previous-" + tag);
