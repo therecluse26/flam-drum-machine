@@ -96,7 +96,10 @@ MyKit/
 
 1. **Velocity Layers**: Use 2-4 velocity layers per piece for realistic dynamics
 2. **Round Robin**: Provide 2-4 samples per velocity layer to avoid "machine gun" effect
-3. **Sample Format**: Use WAV or FLAC, 44.1/48 kHz, 24-bit recommended
+3. **Sample Format**: Use WAV or FLAC, 44.1/48 kHz, 24-bit recommended. Record at one
+   rate and publish the other as a derived variant. See
+   [docs/kit-sample-rate-variants.md](../../docs/kit-sample-rate-variants.md)
+   (`tools/kit_resample.py`, `scripts/package_kit.py`).
 4. **Choke Groups**: Assign open/closed hi-hats to the same choke group (e.g., group 0)
 5. **Envelope Tuning**: Adjust ADSR to match the natural decay of each drum
 6. **Relative Paths**: Always use relative paths for sample files
