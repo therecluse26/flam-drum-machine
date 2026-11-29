@@ -691,6 +691,42 @@ TEST_CASE("Offline render straight after a restore waits for the kit", "[plugin]
     CHECK(std::abs(busSample(block, 1)) < 1.0e-6f);
 }
 
+TEST_CASE("An offline block never stalls behind a request that superseded a published one",
+          "[plugin][state]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    ScratchDir scratch;
+    const auto kitA = writeKit(scratch.root, "kit-a", "Kit A", 2);
+    const auto kitB = writeKit(scratch.root, "kit-b", "Kit B", 4);
+
+    FlamAudioProcessor p;
+    p.setKitLocations(locations());
+    prepare(p);
+    p.setNonRealtime(true);
+
+    double elapsedMs = 0.0;
+    {
+        // The host's render thread holds the callback lock across both requests and the block:
+        // the worker publishes A and then cannot take the lock to apply it.
+        const juce::ScopedLock hostLock(p.getCallbackLock());
+        p.loadKit(kitA);
+        juce::Thread::sleep(1000);
+        p.loadKit(kitB);
+
+        juce::AudioBuffer<float> buffer(p.getTotalNumOutputChannels(), kBlockSize);
+        juce::MidiBuffer midi;
+        const auto started = juce::Time::getMillisecondCounterHiRes();
+        p.processBlock(buffer, midi);  // waits for B, which the worker must still be able to load
+        elapsedMs = juce::Time::getMillisecondCounterHiRes() - started;
+    }
+
+    CHECK(elapsedMs < 10000.0);  // was the full 120 s offline timeout
+    REQUIRE(p.waitForKitLoad(kLoadTimeoutMs));
+    CHECK(p.getKitSnapshot().status == KitStatus::Loaded);
+    CHECK(p.getKitSnapshot().file == kitB);
+    CHECK(p.getMixer()->getNumChannels() == 4);
+}
+
 TEST_CASE("Kit changes are broadcast to listeners", "[plugin][state]")
 {
     juce::ScopedJuceInitialiser_GUI juceInit;

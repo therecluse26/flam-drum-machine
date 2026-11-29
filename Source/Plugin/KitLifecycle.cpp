@@ -444,11 +444,29 @@ void Lifecycle::finish(juce::uint32 generation, Outcome outcome)
     // processing (the host renders silence for the few blocks this takes) rather than hold the
     // callback lock and stall the audio thread. In offline mode hold the lock instead: the
     // render thread just waits, and no block is silenced.
+    //
+    // Never block on the callback lock, though: an offline processBlock holds it while it
+    // waits for the newest request, which only this thread can produce. If that block applies
+    // this outcome itself, or a newer request supersedes it, there is nothing left to lock for.
+    std::optional<juce::ScopedTryLock> callbackLock;
+    for (;;)
+    {
+        callbackLock.emplace(processor.getCallbackLock());
+        if (callbackLock->isLocked())
+            break;
+        callbackLock.reset();
+
+        std::unique_lock<std::mutex> lock(sessionMutex);
+        if (exitRequested.load() || session.generation != generation
+            || (session.publishedGeneration == generation && session.publishedApplied))
+            break;
+        sessionCv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+
     bool suspendedHere = false;
     bool wasSuspended = false;
+    if (callbackLock.has_value())
     {
-        const juce::ScopedLock callbackLock(processor.getCallbackLock());
-
         if (processor.isNonRealtime())
         {
             reconfigure(generation);
@@ -459,6 +477,7 @@ void Lifecycle::finish(juce::uint32 generation, Outcome outcome)
             processor.suspendProcessing(true);  // re-enters the (recursive) callback lock
             suspendedHere = true;
         }
+        callbackLock.reset();  // a suspended processor renders silence without waiting on us
     }
 
     if (suspendedHere)
