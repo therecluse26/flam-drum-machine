@@ -253,8 +253,11 @@ MuldjordKit takes the same shape with two `full` variants. The native one is
 `bdf69f0562d6456339879cf7c656e4831b694be9e36e5d261e37436605067a1a`.
 
 Order matters. With no rate preference the plugin picks the first **native**
-variant, so listing `lite` first keeps the lite-default download policy. When
-the session runs at 48 kHz, it picks the first 48k variant.
+variant, so listing `lite` first keeps the lite-default download policy. The
+editor sets the preference to the session (host) rate, so in a 48 kHz session
+it picks the first 48k variant. When a kit is installed only at another rate,
+the Browse tab offers the session-rate variant in the depth already installed
+("Get 48 kHz").
 
 Check the edited index before you commit it:
 
@@ -279,3 +282,26 @@ python3 -I -c "import json,sys; json.load(open('repo/index.json'))" && \
 The variants of one kit never overwrite each other. `flamkit-install.json`
 records the variant's rate and its relation to the native master.
 `RepositoryManager::getInstalledVariants(id)` lists them all.
+
+## Which variant a session plays
+
+The plugin picks among the installed variants at load time:
+
+- Loading (or restoring) an install plays its sibling with the same kit id and
+  **depth** at the session rate, when that one is installed; otherwise the copy
+  asked for. Depth is never switched. A kit without `flamkit-install.json`
+  (your own kits, pre-variant installs) loads exactly as asked.
+- A session saves the kit's identity (`kitId`, `depth`) next to its path, plus
+  the variant's rate and the session rate. Opened on a machine with only the
+  other rate installed, it plays that one (a 48 kHz project with only the
+  44.1 kHz copy plays 44.1 kHz, and the reverse) rather than reporting the kit
+  missing. Saving again keeps the same identity, so nothing flip-flops.
+- Before the host's first `prepareToPlay()`, the saved session rate stands in
+  for the host rate, so a session opens with the right variant in one load.
+- When the host changes rate, the session switches to the sibling at the new
+  rate in the background, if installed. Mixer settings stay as they are.
+- The kit label shows the playing variant's rate ("DRSKit · 44.1 kHz"); its
+  tooltip says when the session runs at a rate that is not installed.
+
+To find a moved kit, the plugin also looks inside the kits directory above,
+where each install keeps its kit one folder down (`kitindex::kitFilesBelow()`).
