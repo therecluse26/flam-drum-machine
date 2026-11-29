@@ -49,7 +49,7 @@ cmake -B "$BUILD_DIR" -S "$REPO_ROOT" \
 # Build only the test targets (not the VST3 — no sanitizer for the plugin binary)
 echo ""
 echo ">>> Building test targets..."
-cmake --build "$BUILD_DIR" --target flam-tests FlamL1Tests -j"$JOBS"
+cmake --build "$BUILD_DIR" --target flam-tests FlamL1Tests flam-plugin-tests flam-demo FlamForge -j"$JOBS"
 
 # Run L1 and L2 tests, skip L3 pluginval (separate concern)
 echo ""

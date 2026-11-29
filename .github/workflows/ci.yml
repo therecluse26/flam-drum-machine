@@ -103,7 +103,7 @@ jobs:
       - name: Build test targets (sanitized)
         run: |
           cmake --build build_sanitized \
-            --target flam-tests FlamL1Tests --parallel
+            --target flam-tests FlamL1Tests flam-plugin-tests flam-demo FlamForge --parallel
 
       - name: "Test — L4 ASan+UBSan"
         env:
