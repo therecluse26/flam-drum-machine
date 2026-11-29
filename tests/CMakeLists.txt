@@ -88,3 +88,83 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 catch_discover_tests(flam-tests)
+
+# ---------------------------------------------------------------------------
+# flam-plugin-tests — FlamAudioProcessor session save/restore, headless.
+#
+# The processor and editor translation units are compiled straight into a console app
+# (no juce_audio_plugin_client), so tests construct FlamAudioProcessor directly and drive it
+# like a host. The JucePlugin_* values below are the ones juce_add_plugin generates for the
+# FLAM target; the editor is linked (createEditor references it) but never instantiated.
+# ---------------------------------------------------------------------------
+juce_add_console_app(flam-plugin-tests PRODUCT_NAME "FLAM Plugin Tests")
+
+target_sources(flam-plugin-tests
+    PRIVATE
+        MixerStateTest.cpp
+        PluginStateTest.cpp
+        ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginProcessor.cpp
+        ${CMAKE_SOURCE_DIR}/Source/Plugin/PluginEditor.cpp
+        ${CMAKE_SOURCE_DIR}/Source/Plugin/KitSession.cpp
+        ${CMAKE_SOURCE_DIR}/Source/Plugin/KitLifecycle.cpp
+        ${CMAKE_SOURCE_DIR}/Source/Repository/RepositoryManager.cpp
+        ${FLAM_ENGINE_SOURCES})
+
+target_include_directories(flam-plugin-tests PRIVATE ${CMAKE_SOURCE_DIR}/Source)
+
+target_compile_definitions(flam-plugin-tests
+    PRIVATE
+        JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_STANDALONE_FILTER_WINDOW_USE_KIOSK_MODE=0
+        JucePlugin_Name="FLAM"
+        JucePlugin_WantsMidiInput=1
+        JucePlugin_ProducesMidiOutput=0
+        JucePlugin_IsMidiEffect=0
+        JucePlugin_Build_Standalone=0
+        # Lets the listener test pump the message loop (runDispatchLoopUntil).
+        JUCE_MODAL_LOOPS_PERMITTED=1)
+
+target_link_libraries(flam-plugin-tests
+    PRIVATE
+        Catch2::Catch2WithMain
+        juce::juce_audio_basics
+        juce::juce_audio_devices
+        juce::juce_audio_formats
+        juce::juce_audio_processors
+        juce::juce_audio_utils
+        juce::juce_core
+        juce::juce_cryptography
+        juce::juce_data_structures
+        juce::juce_dsp
+        juce::juce_events
+        juce::juce_graphics
+        juce::juce_gui_basics
+        juce::juce_gui_extra
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags)
+
+if(YAML_CPP_FOUND)
+    target_include_directories(flam-plugin-tests PRIVATE ${YAML_CPP_INCLUDE_DIRS})
+    target_compile_definitions(flam-plugin-tests PRIVATE FLAM_YAML_SUPPORT=1)
+    if(DEFINED YAML_CPP_FETCHED)
+        target_link_libraries(flam-plugin-tests PRIVATE yaml-cpp::yaml-cpp)
+    else()
+        target_link_libraries(flam-plugin-tests PRIVATE ${YAML_CPP_LIBRARIES})
+    endif()
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(flam-plugin-tests PRIVATE JUCE_USE_PIPEWIRE=1)
+    target_link_libraries(flam-plugin-tests PRIVATE
+        ${X11_LIBRARIES}
+        ${X11_Xrandr_LIB}
+        ${X11_Xinerama_LIB}
+        ${X11_Xext_LIB}
+        ${X11_Xcursor_LIB})
+endif()
+
+catch_discover_tests(flam-plugin-tests)
