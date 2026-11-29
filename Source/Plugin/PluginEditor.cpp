@@ -971,14 +971,74 @@ FlamAudioProcessorEditor::FlamAudioProcessorEditor(FlamAudioProcessor& p)
     setResizable(true, true);
     setResizeLimits(800, 500, 2400, 1400);
 
-    // Scan for available kits and load last one
+    // The processor chooses and loads the kit (restored session or the default); the editor
+    // just shows its state and follows its changes.
     scanForKits();
-    loadLastLoadedKit();
+    audioProcessor.addChangeListener(this);
+    refreshFromProcessor();
 }
 
 FlamAudioProcessorEditor::~FlamAudioProcessorEditor()
 {
+    audioProcessor.removeChangeListener(this);
     setLookAndFeel(nullptr);
+}
+
+void FlamAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
+{
+    refreshFromProcessor();
+}
+
+void FlamAudioProcessorEditor::refreshFromProcessor()
+{
+    const auto snapshot = audioProcessor.getKitSnapshot();
+    const auto kitName = snapshot.reference.getDisplayName();
+
+    juce::String text;
+    auto colour = juce::Colour(FlamColors::TextPrimary);
+
+    switch (snapshot.status)
+    {
+        case KitStatus::None:
+            text = "No kit loaded";
+            break;
+        case KitStatus::Loading:
+            text = "Loading " + kitName + "...";
+            colour = juce::Colour(FlamColors::TextSecondary);
+            break;
+        case KitStatus::Loaded:
+            text = snapshot.kit != nullptr ? snapshot.kit->name : kitName;
+            break;
+        case KitStatus::Missing:
+            text = "Kit missing: " + kitName;
+            colour = juce::Colour(FlamColors::AccentRed);
+            break;
+        case KitStatus::Failed:
+            text = "Kit failed to load: " + kitName;
+            colour = juce::Colour(FlamColors::AccentRed);
+            break;
+    }
+
+    currentKitLabel.setText(text, juce::dontSendNotification);
+    currentKitLabel.setColour(juce::Label::textColourId, colour);
+    currentKitLabel.setTooltip(snapshot.error.isNotEmpty() ? snapshot.error : snapshot.reference.path);
+
+    // While a kit loads, keep the previous pads and strips; the processor is about to replace them.
+    if (snapshot.status == KitStatus::Loading)
+        return;
+
+    if (snapshot.kit != currentKit)
+    {
+        currentKit = snapshot.kit;
+        updateDrumPadsFromKit();
+    }
+
+    if (snapshot.generation != shownMixerGeneration)
+    {
+        shownMixerGeneration = snapshot.generation;
+        if (perChannelMixerPanel)
+            perChannelMixerPanel->refreshChannels();
+    }
 }
 
 void FlamAudioProcessorEditor::paint(juce::Graphics& g)
@@ -1071,34 +1131,8 @@ void FlamAudioProcessorEditor::triggerDrumPad(int midiNote, float velocity)
 
 void FlamAudioProcessorEditor::scanForKits()
 {
-    availableKits.clear();
-
-    // Load kit list from settings file (no directory scanning)
-    auto options = juce::PropertiesFile::Options();
-    options.applicationName = "FLAM";
-    options.filenameSuffix = ".settings";
-    options.osxLibrarySubFolder = "Application Support";
-
-    juce::PropertiesFile props(options);
-    auto kitList = props.getValue("kitPaths");
-
-    if (kitList.isNotEmpty())
-    {
-        // Parse pipe-separated list of kit paths
-        auto tokens = juce::StringArray::fromTokens(kitList, "|", "");
-        for (const auto& token : tokens)
-        {
-            if (token.isNotEmpty())
-            {
-                juce::File kitFile(token);
-                // Verify the file still exists before adding
-                if (kitFile.existsAsFile())
-                {
-                    availableKits.push_back(kitFile);
-                }
-            }
-        }
-    }
+    // Kit list from the shared settings file (no directory scanning); missing kits are skipped.
+    availableKits = KitSettings::getLibraryKits();
 }
 
 void FlamAudioProcessorEditor::openKitBrowser()
@@ -1171,131 +1205,30 @@ void FlamAudioProcessorEditor::removeKitFromLibrary(const juce::File& kitFile)
     // Persist to settings
     saveKitList();
 
-    // If the removed kit was the currently loaded kit, clear it
-    if (currentKitFile == kitFile)
-    {
-        currentKitFile = juce::File();
-        currentKitLabel.setText("No kit loaded", juce::dontSendNotification);
+    // If the removed kit is the session's kit, switch to the first remaining kit (if any).
+    const auto snapshot = audioProcessor.getKitSnapshot();
+    const bool isCurrentKit = snapshot.file == kitFile
+                           || snapshot.reference.path == kitFile.getFullPathName();
 
-        // Load the first available kit if any exist
-        if (!availableKits.empty())
-        {
-            loadKitFromPath(availableKits[0]);
-        }
-    }
+    if (isCurrentKit && !availableKits.empty())
+        loadKitFromPath(availableKits[0]);
 }
 
 void FlamAudioProcessorEditor::saveKitList()
 {
-    auto options = juce::PropertiesFile::Options();
-    options.applicationName = "FLAM";
-    options.filenameSuffix = ".settings";
-    options.osxLibrarySubFolder = "Application Support";
-
-    juce::PropertiesFile props(options);
-
-    // Join paths with pipe separator
-    juce::String kitList;
-    for (size_t i = 0; i < availableKits.size(); ++i)
-    {
-        if (i > 0)
-            kitList += "|";
-        kitList += availableKits[i].getFullPathName();
-    }
-
-    props.setValue("kitPaths", kitList);
-    props.save();
+    KitSettings::setLibraryKits(availableKits);
 }
 
 void FlamAudioProcessorEditor::loadKitFromPath(const juce::File& kitFile)
 {
     if (kitFile.existsAsFile() && kitFile.getFileName() == "flamkit.yaml")
     {
-        // Store current kit file
-        currentKitFile = kitFile;
+        // The processor parses, loads and configures the mixer on its own worker thread, then
+        // notifies us (changeListenerCallback) to update the label, pads and mixer strips.
+        audioProcessor.loadKit(kitFile);
 
-        // Load kit metadata
-        auto loader = std::make_unique<FlamKitLoader>();
-        auto kit = loader->loadKit(kitFile);
-        if (kit)
-        {
-            // Store the loaded kit
-            currentKit = std::move(kit);
-
-            // Update UI label
-            currentKitLabel.setText(currentKit->name, juce::dontSendNotification);
-
-            // Update drum pads to match the kit
-            updateDrumPadsFromKit();
-
-            // Configure mixer with kit's channel count. Goes through the processor so the
-            // channel rebuild + FX-buffer reallocation happen with audio processing suspended
-            // (calling mixer->setNumChannels() directly here raced the audio thread and left
-            // channelFXBuffers undersized → out-of-bounds crash on the next processBlock).
-            audioProcessor.configureMixerForChannels(currentKit->channelNames);
-
-            // Refresh the mixer UI
-            if (perChannelMixerPanel)
-                perChannelMixerPanel->refreshChannels();
-        }
-        else
-        {
-            currentKit.reset();
-            currentKitLabel.setText(kitFile.getParentDirectory().getFileName(), juce::dontSendNotification);
-        }
-
-        // Launch kit loading on a background thread for the audio engine
-        juce::Thread::launch([this, kitFile]()
-        {
-            audioProcessor.getEngine()->loadKit(kitFile);
-        });
-
-        // Save as last loaded kit
-        saveLastLoadedKit(kitFile);
-    }
-}
-
-void FlamAudioProcessorEditor::saveLastLoadedKit(const juce::File& kitFile)
-{
-    auto options = juce::PropertiesFile::Options();
-    options.applicationName = "FLAM";
-    options.filenameSuffix = ".settings";
-    options.osxLibrarySubFolder = "Application Support";
-
-    juce::PropertiesFile props(options);
-    props.setValue("lastLoadedKit", kitFile.getFullPathName());
-    props.save();
-}
-
-void FlamAudioProcessorEditor::loadLastLoadedKit()
-{
-    auto options = juce::PropertiesFile::Options();
-    options.applicationName = "FLAM";
-    options.filenameSuffix = ".settings";
-    options.osxLibrarySubFolder = "Application Support";
-
-    juce::PropertiesFile props(options);
-    auto lastKitPath = props.getValue("lastLoadedKit");
-
-    if (lastKitPath.isNotEmpty())
-    {
-        juce::File lastKit(lastKitPath);
-
-        // Find this kit in the available kits list
-        for (const auto& kitFile : availableKits)
-        {
-            if (kitFile == lastKit)
-            {
-                loadKitFromPath(lastKit);
-                return;
-            }
-        }
-    }
-
-    // If no last kit or not found, load the first available kit
-    if (!availableKits.empty())
-    {
-        loadKitFromPath(availableKits[0]);
+        // Default kit for the next new instance. Never consulted when a session is restored.
+        KitSettings::setLastLoadedKit(kitFile);
     }
 }
 

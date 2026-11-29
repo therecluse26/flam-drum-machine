@@ -304,7 +304,11 @@ private:
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DrumPad)
 };
 
-class FlamAudioProcessorEditor : public juce::AudioProcessorEditor
+// The editor is a client of the processor's kit lifecycle: it asks the processor to load kits
+// and redraws from getKitSnapshot() when the processor broadcasts a change. It never loads
+// kits itself, so a session restores the same with or without an editor.
+class FlamAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                 private juce::ChangeListener
 {
 public:
     FlamAudioProcessorEditor(FlamAudioProcessor&);
@@ -355,8 +359,10 @@ private:
     void removeKitFromLibrary(const juce::File& kitFile);
     void handleKitRemoval(const juce::File& kitFile);
     void onRemoteKitInstalled(const juce::File& kitYaml);
-    void saveLastLoadedKit(const juce::File& kitFile);
-    void loadLastLoadedKit();
+
+    // Processor kit lifecycle -> UI
+    void changeListenerCallback(juce::ChangeBroadcaster*) override;
+    void refreshFromProcessor();
 
     // Kit browser window
     class KitBrowserWindow;
@@ -370,8 +376,10 @@ private:
 
     // Kit library
     std::vector<juce::File> availableKits;
-    juce::File currentKitFile;
-    std::unique_ptr<DrumKit> currentKit;
+
+    // What the UI currently shows, from the processor's last KitSnapshot.
+    std::shared_ptr<const DrumKit> currentKit;   // pads are built from this
+    juce::uint32 shownMixerGeneration = 0;       // request whose mixer layout the panel shows
 
     void addKitToLibrary(const juce::File& kitFile);
     void saveKitList();
