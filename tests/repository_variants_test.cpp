@@ -460,6 +460,7 @@ TEST_CASE ("two rates of one kit install side by side and can be related", "[rep
     CHECK (yaml48 == tmp.kits().getChildFile ("testkit@48000-full/Kit-48k/flamkit.yaml"));
     CHECK (yaml44.loadFileAsString().contains ("sampleRate: 44100"));
     CHECK (yaml48.loadFileAsString().contains ("sampleRate: 48000"));
+    CHECK (yaml48.getSiblingFile ("samples/a.wav").hasIdenticalContentTo (tmp.assets().getChildFile ("Kit-1.0-48k-src/a.wav")));
     CHECK_FALSE (tmp.kits().getChildFile (".partial").findChildFiles (juce::File::findFilesAndDirectories, false).size() > 0);
 
     auto installed = mgr.getInstalledVariants ("testkit");

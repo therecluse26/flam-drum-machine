@@ -49,7 +49,9 @@ What it does:
 - Copies licence, readme and attribution files, the cover image and any
   `--include` globs. It changes only the informational top-level `sampleRate`
   line of each kit file, or inserts one after `version:`. Comments, key order,
-  unknown keys (`formatVersion`, …) and line endings are untouched.
+  unknown keys (`formatVersion`, …) and line endings are untouched. A kit file,
+  sample or copied file that is a symlink resolving outside the kit directory
+  is refused.
 - Writes `flamkit-variant.json` (provenance: source rate, settings, kit gain,
   per-file facts, verification result) and tags every WAV with an ICMT comment.
   Running the tool on a derived variant is refused, because only a master is a
@@ -132,7 +134,8 @@ attribution files and the trimmed variant manifest. It then writes a
 deterministic deflate-1 zip, splits it above 1900 MiB into `<name>.zip.NN.part`,
 merges `<Kit>-SHA256SUMS.txt`, and prints the index entry
 (`<name>.index-variant.json`). It refuses a variant whose verification did not
-pass, and it never touches the network.
+pass and any file that symlinks outside the kit directory, and it never touches
+the network.
 
 ```sh
 REL=https://github.com/therecluse26/flam-drum-machine/releases/download
@@ -279,3 +282,16 @@ python3 -I -c "import json,sys; json.load(open('repo/index.json'))" && \
 The variants of one kit never overwrite each other. `flamkit-install.json`
 records the variant's rate and its relation to the native master.
 `RepositoryManager::getInstalledVariants(id)` lists them all.
+
+An install works in `kits/.partial/` (`<dir>-<tag>.zip` download, `.new`
+staging, `.old` the install being replaced) and moves into place only when
+complete. Cancelling (closing the editor) stops the download, the SHA-256 and
+the extraction at their next chunk and leaves nothing behind. Each install
+first sweeps `.partial`: an `.old` whose install is missing is put back, and
+other entries are deleted once untouched for an hour, except those of installs
+running in this process. The client refuses a download larger than the index
+states (4 GiB if it states no size, since JUCE's zip reader has no ZIP64), an
+archive that would unpack to more than 32 GiB or to more than the disk has
+free, an entry that unpacks past its stated size, and a cover image over 8 MB.
+Kit ids are compared ignoring case and are not namespaced per repository: the
+first repository to list an id keeps it.
