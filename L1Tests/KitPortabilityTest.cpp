@@ -62,7 +62,8 @@ juce::StringArray sampleFileValues(const juce::File& kitFile)
     {
         const auto trimmed = line.trim().trimCharactersAtStart("- ");
         if (trimmed.startsWith("sampleFile:"))
-            values.add(trimmed.fromFirstOccurrenceOf("sampleFile:", false, false).trim().unquoted());
+            values.add(trimmed.fromFirstOccurrenceOf("sampleFile:", false, false).trim().unquoted()
+                           .replace("\\\\", "\\"));   // undo saveKit's double-quote escaping
     }
     return values;
 }
@@ -103,6 +104,7 @@ public:
         testFileOutsideKitStaysLoadableAndIsReported();
         testFlamForgeExportIsSelfContained();
         testPathsStartingWithTildeStayRelative();
+        testBackslashInFileNameIsReported();
     }
 
 private:
@@ -441,6 +443,47 @@ private:
                 expect(layers[1].sampleFile == home.getChildFile("flamkit_home_probe.wav"),
                        layers[1].sampleFile.getFullPathName());
             }
+        }
+
+        scratch.deleteRecursively();
+    }
+
+    void testBackslashInFileNameIsReported()
+    {
+        beginTest("On macOS/Linux a file name containing '\\' is saved absolute and reported");
+
+        // Windows cannot create such a name, so there is nothing to test there.
+        if (juce::File::getSeparatorChar() != '/')
+            return;
+
+        auto scratch = makeScratchDir("flamkit_backslash_name");
+        const auto kitDir = scratch.getChildFile("Kit");
+        const auto normal = kitDir.getChildFile("Samples/normal.wav");
+        const auto odd = kitDir.getChildFile("Samples").getChildFile("odd\\name.wav");
+        expect(writeTestWav(normal));
+        expect(writeTestWav(odd));
+        expect(odd.existsAsFile() && odd.getFileName() == "odd\\name.wav", odd.getFullPathName());
+
+        const auto kitFile = kitDir.getChildFile("flamkit.yaml");
+        FlamKitLoader loader;
+        expect(loader.saveKit(makeOnePieceKit({ normal, odd }), kitFile), loader.getLastError());
+        expectEquals(loader.getNonPortablePaths().size(), 1);
+        expect(loader.getNonPortablePaths()[0] == odd);
+
+        // Never the wrong relative path "Samples/odd/name.wav".
+        juce::StringArray expected;
+        expected.add("Samples/normal.wav");
+        expected.add(odd.getFullPathName());
+        expect(sampleFileValues(kitFile) == expected, sampleFileValues(kitFile).joinIntoString(", "));
+
+        auto loaded = loader.loadKit(kitFile);
+        expect(loaded != nullptr, loader.getLastError());
+        if (loaded)
+        {
+            const auto& layers = loaded->pieces[0].articulations[0].layers;
+            expect(layers[1].sampleFile == odd, layers[1].sampleFile.getFullPathName());
+            for (const auto& layer : layers)
+                expect(layer.sampleFile.existsAsFile(), layer.sampleFile.getFullPathName());
         }
 
         scratch.deleteRecursively();

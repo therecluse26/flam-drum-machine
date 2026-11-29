@@ -336,17 +336,27 @@ juce::String FlamKitLoader::pathForKitFile(const juce::File& file, const juce::F
         return {};
 
     // Inside the kit folder: relative, '/'-separated, so the folder can move between machines and OSes.
+    // On macOS and Linux '\' is an ordinary file-name character, but the loader reads it as a
+    // separator, so a name containing one has no relative spelling and is handled like a file
+    // outside the folder.
+    const bool windowsSeparators = juce::File::getSeparatorChar() == '\\';
     if (file.isAChildOf(kitDirectory))
     {
-        const auto relative = file.getRelativePathFrom(kitDirectory).replaceCharacter('\\', '/');
+        auto relative = file.getRelativePathFrom(kitDirectory);
 
-        // On macOS and Linux a leading '~' reads back as a home directory ("~/x", "~user/x"),
-        // so a folder or file named "~takes" is written "./~takes/...", which stays relative.
-        return relative.startsWithChar('~') ? "./" + relative : relative;
+        if (windowsSeparators || !relative.containsChar('\\'))
+        {
+            relative = relative.replaceCharacter('\\', '/');
+
+            // On macOS and Linux a leading '~' reads back as a home directory ("~/x", "~user/x"),
+            // so a folder or file named "~takes" is written "./~takes/...", which stays relative.
+            return relative.startsWithChar('~') ? "./" + relative : relative;
+        }
     }
 
-    // Outside it: a relative "../" path would break as soon as the kit folder is moved or
-    // zipped on its own, so keep the file loadable where it is and report it to the caller.
+    // Otherwise write the absolute path: a relative "../" path would break as soon as the kit
+    // folder is moved or zipped on its own. The file stays loadable on this machine and is
+    // reported to the caller. (The loader keeps '\' in absolute paths.)
     nonPortablePaths.add(file);
     return file.getFullPathName();
 }
