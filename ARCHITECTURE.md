@@ -102,10 +102,12 @@ Pure multichannel voice renderer (FLA-70). Owns:
 | `inputLevel` / `outputLevel` | `atomic<float>` | Level metering (read by UI) |
 
 `processBlock()` sequence (audio thread):
-1. Iterate `MidiBuffer` → `handleMidiEvent()` → `VoiceManager::triggerNote/releaseNote()`
-2. Resize `internalBuffer` if block size increased (known allocation risk — see §4)
-3. `internalBuffer.clear()` then `voiceManager->renderNextBlock(internalBuffer, ...)`
+1. `internalBuffer.clear()`. The block is clamped to the size `prepareToPlay()` allocated; nothing resizes.
+2. Walk the `MidiBuffer`: render voices up to each event's sample position, then apply the event (`handleMidiEvent()` → `VoiceManager::triggerNote()` with offset 0). A note-on at offset k sounds at k, and the choke, retrigger release or steal fade it causes starts at k too. Output does not depend on the host block size.
+3. Render the rest of the block.
 4. `buffer.clear()` — zero the legacy stereo output buffer; callers use `getMultiChannelBuffer()`
+
+MIDI note-off is ignored: drum hits are one-shot (`VoiceManager::releaseNote()` remains for explicit callers). `setNonRealtime(bool)` (an `AudioProcessor` override; `PluginProcessor` passes `isNonRealtime()` each block, `flam-render` passes true) makes rendering wait for streamed data, so a bounce is complete and deterministic. `getStreamUnderrunCount()` counts realtime underruns.
 
 All post-render processing (EQ, compression, gain, mixing) lives in `Mixer::process()`, called by `PluginProcessor` and `flam-render` after this method returns.
 
@@ -115,30 +117,33 @@ Manages the voice pool and kit metadata.
 
 - `MAX_VOICES = 128`, `MAX_CHOKE_GROUPS = 16`
 - Active polyphony limit: `maxActiveVoices` atomic (default 64)
-- Voice allocation: linear scan via `findFreeVoice()` + LRU stealing
+- Voice allocation: linear scan via `findFreeVoice()` + LRU stealing. A stolen voice is swapped into one of 8 fade-overflow slots (`TOTAL_VOICE_SLOTS = 136`) and ramps out over 10 ms.
+- **One-shot hits:** a voice plays its whole sample. Only a choke, a same-note retrigger (40 ms quick release) or a steal stops it early; each of these also lowers the voice's stream end so the disk stops fetching what won't play.
 - **Choke groups:** when a new note triggers a choke group, `handleChokeGroup()` stops all voices in that group except the new one
-- **Round-robin:** per-MIDI-note `RecentSampleHistory` (ring buffer, 10 entries) prevents immediate repetition; `findBestLayer()` selects from available `SampleLayer`s weighted away from recent plays
-- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` — called from a background thread launched in `PluginEditor`; guarded by `isKitLoading` atomic. Audio thread checks `isKitLoading` before voice allocation
-- **SpinLock:** `voiceLock` guards the `voices` vector at 8 call sites in voice management. Note: spin-locks are real-time safe (no OS yield) but add latency under contention — see RT-safety rules §4
+- **Round-robin:** per-MIDI-note `RecentSampleHistory` (ring buffer, 10 entries) prevents immediate repetition; `findBestLayer()` picks a random layer among the velocity-matching ones not recently played, falling back to the nearest layer. It allocates nothing (count, then walk to the k-th candidate).
+- **Kit loading:** `loadKit(unique_ptr<DrumKit>)` swaps the kit under `voiceLock` (after silencing every voice), then a joinable loader thread reads each layer's preload, sizes the stream pool for the kit (`configureStreamPool()`), and publishes the preloads under `voiceLock`. The old kit is destroyed only after the disk thread has been quiesced (`retireKit()`).
+- **SpinLock:** `voiceLock` serialises everything that touches voices or stream slots: `renderNextBlock`, `triggerNote` (audio thread, and message thread for UI pads), `releaseNote`, kit swap and preload publishing. Nothing that holds it allocates, frees or does I/O.
+- `offlineMode` (`flam-render`, `flam-demo -o`): preloads whole samples (up to 30 s) and implies non-realtime rendering.
 
 ### SampleVoice (`Source/Core/SampleVoice.h`, `SampleVoice.cpp`) ✅
 
 Renders a single playing sample voice. Each `VoiceManager::Voice` owns one `SampleVoice`.
 
 - ADSR envelope per `Articulation` (attack/hold/decay/sustain/release)
-- Hybrid playback: plays `preloadBuffer` (first 100ms in RAM) then hands off to streamed data from `SampleStreamingManager`
-- `active` atomic (`SampleVoice.h:116`) — set/cleared across threads; audio thread reads it without lock
+- Hybrid playback: reads `preloadBuffer` (first 100 ms in RAM), then its own ring in `SampleStreamingManager`. Each `SampleVoice` is bound to one ring slot for life, so the ring travels with it into a fade slot.
+- Block-based: per-sample gains (velocity × ADSR × steal fade) go into a scratch buffer, then matched-rate playback is `FloatVectorOperations::addWithMultiply` over contiguous preload and ring spans. Mismatched rates use linear interpolation, in `mixInterpolated()` only. Positions are host-rate frames.
+- The voice ends at the earliest of: source end, release end, steal-fade end. Late streamed frames play as silence (realtime) and the rest of the hit stays time-aligned; in non-realtime mode the voice waits for them.
 
 ### SampleStreamingManager (`Source/Core/SampleStreamingManager.h`, `SampleStreamingManager.cpp`) ✅
 
-Background thread (`juce::Thread`, priority `high`) for disk streaming.
+A fixed pool of per-voice read-ahead rings plus one disk thread (`juce::Thread`, priority `high`).
 
 - `PRELOAD_MS = 100` — 100 ms of each sample preloaded into `SampleLayer::preloadBuffer`
-- `STREAM_BUFFER_SIZE = 8192` samples per streaming chunk
-- **Audio → streaming:** `requestFifo` (capacity 32) + `requestQueue` array — `AbstractFifo` for lock-free SPSC
-- **Streaming → audio:** `dataFifo` (capacity 64) + `dataQueue` array — lock-free SPSC
-- `cancelStream(voiceId)` sets `StreamRequest::cancelled` atomic; streaming thread skips cancelled requests
-- `getNextStreamedData()` — polled from audio thread; returns `nullptr` if no data yet (non-blocking)
+- **Pool:** one ring per voice slot (136), `RING_FRAMES = 16384` frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. A 13-channel kit reserves 832 KiB per voice, 110.5 MiB in total; a stereo kit 17 MiB. The pool is allocated (not zeroed) on the kit-load thread, only when the kit's width changes. Pages are touched only by slots that actually stream, so the resident set follows the polyphony in use.
+- **Per-slot state** is atomics only: write head (stream generation | frame, published by a CAS), read floor, stream end. The consumer (`SampleVoice` under `voiceLock`) opens, limits and closes streams; the disk thread is the only writer of ring data.
+- **Disk thread:** each pass serves the slot with the least runway (buffered time ahead of its playhead), reading 1024–4096 frames from `max(written, readFloor)` up to `min(streamEnd, readFloor + RING_FRAMES)`. It never reads past what the voice will play, skips data that is already late, and discards a read whose stream was closed or reopened meanwhile. Idle, it polls every 2 ms. File readers stay in a 64-entry LRU cache.
+- **Non-realtime:** `waitForFrames()` wakes the disk thread and waits on an event the disk thread signals after each read (5 s safety timeout; it also gives up when a `ServiceLock` is wanted, so a kit swap can't stall behind it).
+- `getUnderrunCount()` — times a voice needed frames that had not arrived.
 
 ---
 
@@ -163,13 +168,14 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 
 - **Pre-allocate in `prepareToPlay()`:** All buffers, filter state, FX chain state sized there. `processBlock()` must work with pre-allocated memory only.
 - **Atomics for UI↔audio communication:** All parameters bridged via `std::atomic<T>` or `juce::Atomic<T>`. UI thread writes; audio thread reads with `memory_order_relaxed` for meter values, `memory_order_acquire/release` for control signals.
-- **Lock-free queues for thread handoff:** Use `juce::AbstractFifo` + a fixed-size array (see `SampleStreamingManager`). Never pass `std::queue` or `std::deque` across thread boundaries without locking.
-- **SpinLock scope must be minimal:** `VoiceManager`'s `voiceLock` is held only for the voice list mutation. DSP processing happens outside the lock.
+- **Lock-free handoff between threads:** atomics with acquire/release (see `SampleStreamingManager`'s per-slot write head and read floor), or `juce::AbstractFifo` + a fixed-size array. Never pass `std::queue` or `std::deque` across thread boundaries without locking.
+- **SpinLock scope:** `VoiceManager`'s `voiceLock` is held for voice rendering and voice mutation, never for allocation, freeing or I/O. The kit-load thread publishes by pointer swap under it and frees the old object after releasing it.
+- **Tests:** `tests/AudioThreadAllocations.*` counts heap calls made inside `processBlock()`; the streaming tests require zero (skipped under ASan).
 
 ### Current known violations
 
-- `VoiceManager::waitForKitLoaded()` (`VoiceManager.h:60`) spins with `juce::Thread::sleep(10)` — this is **test/CLI use only**. Do not call from the audio thread.
-- The `internalBuffer` resize guard in `FlamEngine::processBlock()` (line 68–69) can allocate if block size grows unexpectedly. This is a known gap; correct fix is to re-run `prepareToPlay()` when block size changes.
+- `VoiceManager::waitForKitLoaded()` spins with `juce::Thread::sleep(10)` — this is **test/CLI use only**. Do not call from the audio thread.
+- Non-realtime rendering blocks the audio thread on disk data by design (`setNonRealtime(true)`, offline bounce only).
 
 ---
 
@@ -177,15 +183,17 @@ These rules apply to **every code path reachable from `processBlock()`**. Violat
 
 | Thread | Owner | Priority | Communicates via |
 |--------|-------|----------|-----------------|
-| Audio thread | DAW / JUCE | Realtime | Reads atomics; polls `SampleStreamingManager::dataFifo` |
-| Streaming thread | `SampleStreamingManager` | High | `requestFifo` (in), `dataFifo` (out) — both lock-free |
-| Kit-load thread | `juce::Thread::launch()` in `PluginEditor` | Normal | `isKitLoading` atomic; `loadKit()` on `VoiceManager` |
-| UI / message thread | JUCE message loop | Normal | Writes atomics read by audio thread; reads meter atomics |
+| Audio thread | DAW / JUCE | Realtime | Renders under `voiceLock`; reads ring frames below each slot's published write head |
+| Disk thread | `SampleStreamingManager` | High | Fills rings; per-slot atomics; holds `serviceMutex` around each read |
+| Kit-load thread | `VoiceManager::loaderThread` (started by `loadKit()`) | Normal | Publishes preloads under `voiceLock`; swaps the stream pool under `ServiceLock` + `voiceLock` |
+| UI / message thread | JUCE message loop | Normal | `triggerNote()` for pads (under `voiceLock`); writes atomics read by audio thread; reads meter atomics |
+
+**Lock order:** `loadMutex` → `SampleStreamingManager` service lock → `voiceLock`. The audio thread takes only `voiceLock`; nothing that holds `voiceLock` takes the other two.
 
 **State ownership rules:**
 
-- `voices` vector in `VoiceManager` — audio thread primary; mutations guarded by `voiceLock` (SpinLock)
-- `currentKit` in `VoiceManager` — written by kit-load thread under `isKitLoading` flag; audio thread must not access during load
+- `voices` vector and stream-slot consumer state in `VoiceManager` — guarded by `voiceLock` (SpinLock), so each slot has one consumer at a time
+- `currentKit` in `VoiceManager` — swapped under `voiceLock`; layer preloads are published under `voiceLock`; the old kit is freed off the audio thread after the disk thread is quiesced
 - All DSP parameters (`std::atomic<float/bool>`) — written by UI thread, read by audio thread
 - Peak/level meters (`std::atomic<float>` in Mixer channels, `LevelMeter.h:156`, `PeakMeter.h:174`) — written by audio thread, read by UI timer
 

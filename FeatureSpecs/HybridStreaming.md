@@ -12,6 +12,18 @@ Implement memory-efficient hybrid streaming system that keeps RAM usage at 50-10
 
 ---
 
+## As Built (v1.0 engine)
+
+The code below this section is the original design sketch (`HybridStreamingLoader`, smart caching, FIFO queues). What shipped is simpler; it lives in `SampleStreamingManager`, `SampleVoice` and `VoiceManager` (see ARCHITECTURE.md §3–5).
+
+- **Preload:** the first 100 ms (`PRELOAD_MS`) of every layer is read into `SampleLayer::preloadBuffer` on the kit-load thread. Samples no longer than that never stream. No smart caching.
+- **Rings:** a fixed pool of per-voice read-ahead rings, one per voice slot (136), each `RING_FRAMES = 16384` frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. Memory: 64 KiB per channel per voice, so 832 KiB per voice and 110.5 MiB for a 13-channel kit, 17 MiB for stereo. Allocated once per kit width on the kit-load thread, never on the audio thread; pages are touched only by slots that stream.
+- **Disk thread:** one thread fills rings ahead of each playhead, always serving the voice with the least buffered time first, in reads of 1024–4096 frames. It reads only frames the voice will play: it stops at the sample end, and a choke, retrigger or steal lowers that end to the fade. Late frames are skipped, not queued. Readers stay open in a 64-entry LRU cache.
+- **Audio thread:** reads the preload, then ring frames below the slot's published write head. No allocation, free, blocking lock or file I/O. In realtime mode, frames that haven't arrived play as silence and the rest of the hit stays time-aligned; each shortfall increments an atomic underrun counter (`FlamEngine::getStreamUnderrunCount()`).
+- **Non-realtime (bounce):** `FlamEngine::setNonRealtime(true)` (driven by the host's `isNonRealtime()`) makes the renderer wait for each frame, so the output is complete and identical at any block size. `flam-render` also sets offline mode, which preloads whole samples up to 30 s.
+
+---
+
 ## Technical Requirements
 
 ### Core Functionality
@@ -542,17 +554,17 @@ void SampleVoice::renderNextBlock(AudioBuffer<float>& output, int startSample, i
 
 ## Real-Time Safety Constraints
 
-- **Audio Thread:**
-  - ✅ `getPreloadedAttack()` - lock-free read
-  - ✅ `requestStreamingBuffer()` - lock-free FIFO operations
-  - ✅ `releaseStreamingBuffer()` - lock-free FIFO write
-  - ✅ Read from streaming circular buffer - atomic reads only
-  - ❌ **No file I/O, no allocations, no locks**
+- **Audio Thread** (as built):
+  - ✅ Preload and ring reads, gated by the slot's atomic write head
+  - ✅ Opening, limiting and closing a stream: atomic stores only
+  - ✅ Only `voiceLock` (a SpinLock shared with UI pad triggers and kit publishing, none of which allocate or do I/O under it)
+  - ❌ **No file I/O, no allocations, no blocking locks** (except the deliberate wait in non-realtime mode)
+  - `tests/engine_streaming_test.cpp` asserts zero heap calls inside `processBlock()`
 
-- **Background Thread:**
+- **Disk Thread:**
   - Disk I/O allowed (reading WAV files)
-  - Allocation allowed during kit load
-  - Lock-free communication with audio thread via FIFO queues
+  - Allocation allowed (reader cache); ring pool allocation happens on the kit-load thread
+  - Publishes ring data with a release CAS on the slot's write head
 
 ---
 
@@ -563,8 +575,8 @@ void SampleVoice::renderNextBlock(AudioBuffer<float>& output, int startSample, i
    - Start streaming before voice actually triggers
    - Reduces likelihood of underruns
 
-2. **Buffer Sizing**
-   - Circular buffer size: 8192 frames (185ms @ 44.1kHz)
+2. **Buffer Sizing** (as built)
+   - Ring size: 16384 frames per voice (~370 ms @ 44.1 kHz) on top of the 100 ms preload
    - Provides cushion for disk I/O latency
    - Trade-off: larger buffers = more RAM, less underruns
 
