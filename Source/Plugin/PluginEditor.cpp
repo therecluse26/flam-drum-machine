@@ -1063,10 +1063,12 @@ FlamAudioProcessorEditor::FlamAudioProcessorEditor(FlamAudioProcessor& p)
     scanForKits();
     audioProcessor.addChangeListener(this);
     refreshFromProcessor();
+    startTimerHz(4);
 }
 
 FlamAudioProcessorEditor::~FlamAudioProcessorEditor()
 {
+    stopTimer();
     audioProcessor.removeChangeListener(this);
     setLookAndFeel(nullptr);
 }
@@ -1076,8 +1078,16 @@ void FlamAudioProcessorEditor::changeListenerCallback(juce::ChangeBroadcaster*)
     refreshFromProcessor();
 }
 
+void FlamAudioProcessorEditor::timerCallback()
+{
+    if (audioProcessor.getKitWarningSerial() != shownWarningSerial)
+        refreshFromProcessor();
+}
+
 void FlamAudioProcessorEditor::refreshFromProcessor()
 {
+    // Read before the snapshot, so a change between the two is seen again on the next tick.
+    shownWarningSerial = audioProcessor.getKitWarningSerial();
     const auto snapshot = audioProcessor.getKitSnapshot();
     const auto kitName = snapshot.reference.getDisplayName();
 

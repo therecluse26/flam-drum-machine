@@ -91,6 +91,12 @@ public:
     /** Current kit status, reference and metadata. Any non-audio thread. */
     KitSnapshot getKitSnapshot() const;
 
+    /** Changes when the snapshot's warning may have changed without a change message: an offline
+        render whose streamed samples did not arrive from disk in time (the render thread only
+        counts them; posting a message from it would lock the message queue). Lock-free, any
+        thread; the editor polls it. */
+    uint64_t getKitWarningSerial() const noexcept { return engine.getStreamWaitTimeoutCount(); }
+
     /** Block until no kit request is in flight (the mixer is configured and any restored
         mixer state applied). Returns false on timeout. Not for the audio thread. */
     bool waitForKitLoad(int timeoutMs) const;

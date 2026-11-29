@@ -308,7 +308,8 @@ private:
 // and redraws from getKitSnapshot() when the processor broadcasts a change. It never loads
 // kits itself, so a session restores the same with or without an editor.
 class FlamAudioProcessorEditor : public juce::AudioProcessorEditor,
-                                 private juce::ChangeListener
+                                 private juce::ChangeListener,
+                                 private juce::Timer
 {
 public:
     FlamAudioProcessorEditor(FlamAudioProcessor&);
@@ -363,6 +364,11 @@ private:
     // Processor kit lifecycle -> UI
     void changeListenerCallback(juce::ChangeBroadcaster*) override;
     void refreshFromProcessor();
+
+    // Polls FlamAudioProcessor::getKitWarningSerial(): a warning that arrives without a change
+    // message (an offline render with gaps) is shown within a quarter of a second.
+    void timerCallback() override;
+    uint64_t shownWarningSerial = 0;
 
     // Kit browser window
     class KitBrowserWindow;

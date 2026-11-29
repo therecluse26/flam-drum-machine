@@ -95,6 +95,11 @@ FlamAudioProcessor::FlamAudioProcessor()
     compRatioParam = dynamic_cast<juce::AudioParameterFloat*>(parameters.getParameter("comp_ratio"));
     compMakeupGainParam = dynamic_cast<juce::AudioParameterFloat*>(parameters.getParameter("comp_makeup_gain"));
 
+    // An offline block waits for a kit load or rebuild in KitLifecycle::waitForOfflineRender(),
+    // which owns the deadline, the warning and giving up once. The engine's own wait would
+    // start again after the plugin gave up, so it is off.
+    engine.setNonRealtimeKitWaitMs(0);
+
     // Last: its worker drives the engine and mixer above. No kit is loaded here — the host
     // restores state next, and only an instance without restored state gets the default kit
     // (see prepareToPlay / createEditor).

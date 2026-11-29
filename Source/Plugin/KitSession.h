@@ -97,7 +97,10 @@ struct KitSnapshot
     juce::String error;                  // reason for Missing / Failed
     juce::String warning;                // an offline render went ahead without this request's
                                          // kit (it was still loading when the offline wait ran
-                                         // out); kept until the next load or restore
+                                         // out), or had gaps (streamed samples that did not
+                                         // arrive from disk in time); kept until the next load
+                                         // or restore. The gaps arrive without a change message:
+                                         // see FlamAudioProcessor::getKitWarningSerial()
     juce::uint32 generation = 0;         // increments on every load/restore/variant-switch request
     double hostSampleRate = 0.0;         // last prepareToPlay() rate; 0 before the first one
 };
