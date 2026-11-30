@@ -3,11 +3,13 @@
 //
 // Renders the synthetic fixture kit (L1Tests/Fixtures/golden-kit/) with a fixed
 // seed and event schedule, then null-tests the output against a committed
-// reference WAV.  Residual peak must be < -120 dBFS.
+// reference (raw float32).  Residual peak must be < -120 dBFS.
 //
 // To regenerate the golden reference after an intentional DSP change:
 //   FLAM_UPDATE_GOLDEN=1 ./flam-tests "[golden_render]"
-// Review the diff in L1Tests/Fixtures/goldens/golden_render.wav before committing.
+// Then check L1Tests/Fixtures/goldens/golden_render.f32 before committing:
+//   python3 L1Tests/Fixtures/generate_golden.py
+// models the same render independently and prints its residual against it.
 
 #include <catch2/catch_test_macros.hpp>
 #include <juce_core/juce_core.h>
@@ -90,6 +92,9 @@ static juce::AudioBuffer<float> readGolden(const juce::String& path,
 static juce::AudioBuffer<float> renderFixtureKit()
 {
     // Set up the engine in offline/test mode
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     engine.setOfflineMode(true);   // load full samples, no 5ms-preload truncation
     engine.seedRNG(RENDER_SEED);   // deterministic round-robin + humanization

@@ -22,7 +22,8 @@ namespace flamforge
 // builds a flam::DrumKit pointing at those files, serialises it to
 //   <destDir>/<kitName>/flamkit.yaml
 // via flam::FlamKitLoader::saveKit, then reloads the yaml to validate the
-// round-trip.
+// round-trip. Sample paths in the yaml are relative to the kit folder
+// (e.g. "Samples/Kick/Kick_v064_rr00.wav"), so the folder is self-contained.
 // ---------------------------------------------------------------------------
 struct ExportResult
 {
@@ -30,6 +31,11 @@ struct ExportResult
     juce::String message;
     juce::File   kitYaml;
     int          wavCount = 0;
+
+    // Files saveKit() had to write as absolute paths because they lie outside the
+    // kit folder; when non-empty, `message` carries a warning. Empty for a normal
+    // export, which writes every sample under <kitName>/Samples/.
+    juce::StringArray nonPortablePaths;
 };
 
 ExportResult exportKit (const juce::String& kitName,

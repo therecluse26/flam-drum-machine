@@ -191,8 +191,12 @@ int main(int argc, char* argv[])
     // Already sorted because loadSequence sorted by timeMs
 
     // Set up engine
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
-    engine.setOfflineMode(true);   // load full samples, no streaming races
+    engine.setOfflineMode(true);   // whole samples in RAM (up to 30 s)
+    engine.setNonRealtime(true);   // anything longer streams, and rendering waits for it
 
     if (cfg.hasSeed)
         engine.seedRNG(cfg.seed);

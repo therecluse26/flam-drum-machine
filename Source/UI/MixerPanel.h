@@ -35,13 +35,16 @@ public:
     ~MixerPanel() override = default;
 
     /**
-     * @brief Refresh channel strips to match current mixer configuration
+     * @brief Refresh all strips to match the current mixer configuration and settings
      *
-     * Call this when kit loads with different channel count.
+     * Call this when a kit loads or a session is restored.
      */
     void refreshChannels()
     {
         updateChannelStrips();
+
+        if (masterChannelStrip)
+            masterChannelStrip->refreshFromMixer();
     }
 
     void paint(juce::Graphics& g) override

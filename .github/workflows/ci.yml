@@ -103,7 +103,7 @@ jobs:
       - name: Build test targets (sanitized)
         run: |
           cmake --build build_sanitized \
-            --target flam-tests FlamL1Tests --parallel
+            --target flam-tests FlamL1Tests flam-plugin-tests flam-demo FlamForge --parallel
 
       - name: "Test — L4 ASan+UBSan"
         env:
@@ -120,7 +120,7 @@ jobs:
 # ============================================================================
   macos:
     name: "macOS Universal (arm64+x86_64)"
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout
@@ -138,7 +138,7 @@ jobs:
           path: build/_pluginval_bin
           key: pluginval-macos-${{ env.PLUGINVAL_VERSION }}
 
-      # Ninja is pre-installed on macos-14 runners.
+      # Ninja is pre-installed on macos-15 runners.
       - name: Configure (Universal Release)
         run: |
           cmake -B build -S . -G Ninja \

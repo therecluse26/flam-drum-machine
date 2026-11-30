@@ -5,107 +5,91 @@
 #pragma once
 
 #include <juce_audio_basics/juce_audio_basics.h>
-#include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <atomic>
 
 namespace flam {
 
 /**
- * @brief 10-Band Graphic EQ with ISO-standard frequency bands
+ * @brief 10-band graphic EQ: fixed-frequency peaking filters an octave apart.
  *
- * Provides fixed-frequency peaking filters at standard 1/3-octave intervals.
- * Each band can be adjusted from -12 dB to +12 dB.
+ * Each band can be adjusted from -12 dB to +12 dB. Up to MAX_CHANNELS channels, each with its
+ * own filter state, so every channel is equalised identically.
  *
- * Thread-safe: Parameters can be updated from UI thread while processing audio.
- * Audio processing is allocation-free and real-time safe.
+ * Threading: setEnabled(), setBandGain() and reset() may be called from any thread, including
+ * the audio thread, while audio is processed: they only store atomics. process() picks the
+ * change up at the start of its next block and recomputes the coefficients of the bands that
+ * changed there, without allocating; the filter state is kept, so a gain change takes effect
+ * at a block boundary as it always has. prepareToPlay() is not real-time safe and must not
+ * run concurrently with process().
  */
 class TenBandGraphicEQ
 {
 public:
     static constexpr int NUM_BANDS = 10;
+    static constexpr int MAX_CHANNELS = 2;  // the master is stereo, channel strips are mono
 
-    // ISO standard 1/3-octave frequencies
+    // Band centres, an octave apart.
     static constexpr float BAND_FREQUENCIES[NUM_BANDS] = {
         31.25f, 62.5f, 125.0f, 250.0f, 500.0f,
         1000.0f, 2000.0f, 4000.0f, 8000.0f, 16000.0f
     };
 
+    static constexpr float MIN_GAIN_DB = -12.0f;
+    static constexpr float MAX_GAIN_DB = 12.0f;
+
     TenBandGraphicEQ();
     ~TenBandGraphicEQ() = default;
 
     /**
-     * @brief Prepare the EQ for audio processing
-     * @param sampleRate Sample rate in Hz
-     * @param maximumBlockSize Maximum expected block size
-     *
-     * Call this before processing audio. Not real-time safe.
+     * @brief Prepare for processing at a sample rate; clears the filter state.
+     * @param maximumBlockSize Unused: process() takes blocks of any size.
      */
     void prepareToPlay(double sampleRate, int maximumBlockSize);
 
     /**
-     * @brief Process audio through the EQ
-     * @param buffer Audio buffer to process (modified in-place)
-     * @param numSamples Number of samples to process
+     * @brief Equalise the first numSamples frames of the buffer in place.
      *
-     * Real-time safe, allocation-free. Early returns if bypassed.
+     * Processes exactly min(numSamples, buffer.getNumSamples()) frames of the first
+     * MAX_CHANNELS channels; further channels are left as they are. The output does not depend
+     * on how the audio is split into blocks. Real-time safe and allocation-free; does nothing
+     * while disabled.
      */
     void process(juce::AudioBuffer<float>& buffer, int numSamples);
 
-    /**
-     * @brief Enable or bypass the EQ
-     * @param shouldBeEnabled True to enable, false to bypass
-     *
-     * Thread-safe: can be called from UI thread.
-     */
-    void setEnabled(bool shouldBeEnabled) { enabled.store(shouldBeEnabled); }
+    /** Enable or bypass. Any thread. Enabling starts the filters from silence. */
+    void setEnabled(bool shouldBeEnabled);
+    bool isEnabled() const { return enabled.load(std::memory_order_relaxed); }
 
-    /**
-     * @brief Check if EQ is enabled
-     * @return True if enabled, false if bypassed
-     */
-    bool isEnabled() const { return enabled.load(); }
-
-    /**
-     * @brief Set gain for a specific frequency band
-     * @param bandIndex Band index (0-9)
-     * @param gainDb Gain in decibels (-12 to +12 dB)
-     *
-     * Thread-safe: can be called from UI thread.
-     * Filter coefficients are updated on next audio callback.
-     */
+    /** Set a band's gain in dB, clamped to [MIN_GAIN_DB, MAX_GAIN_DB]. Any thread. */
     void setBandGain(int bandIndex, float gainDb);
-
-    /**
-     * @brief Get current gain for a frequency band
-     * @param bandIndex Band index (0-9)
-     * @return Gain in decibels
-     */
     float getBandGain(int bandIndex) const;
 
-    /**
-     * @brief Reset all bands to 0 dB (flat response)
-     */
+    /** Every band to 0 dB (flat). Any thread. */
     void reset();
 
 private:
+    // One biquad (RBJ peaking filter), normalised so a0 = 1, in transposed direct form II.
+    struct Biquad
+    {
+        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    };
+
+    static Biquad makePeak(double sampleRate, double frequency, float gainDb) noexcept;
+    void updateChangedBands() noexcept;  // audio thread
+    void clearState() noexcept;          // audio thread (or prepareToPlay)
+
+    // Written by any thread, read by process().
     std::atomic<bool> enabled{false};
-    std::array<std::atomic<float>, NUM_BANDS> bandGains;  // dB values
+    std::array<std::atomic<float>, NUM_BANDS> bandGains;  // dB
+    std::atomic<bool> coefficientsNeedUpdate{true};       // set after a gain is stored
+    std::atomic<bool> stateNeedsClear{false};             // set before enabling
 
-    // DSP filter state (audio thread only)
-    std::array<juce::dsp::IIR::Filter<float>, NUM_BANDS> filters;
+    // process() (audio thread) only, and prepareToPlay().
     double sampleRate{44100.0};
-
-    // Flag to trigger coefficient update on next audio callback
-    std::atomic<bool> coefficientsNeedUpdate{true};
-
-    /**
-     * @brief Update filter coefficients based on current band gains
-     *
-     * Called from audio thread when parameters change.
-     * Uses peaking filters with Butterworth Q for smooth response.
-     */
-    void updateCoefficients();
+    std::array<float, NUM_BANDS> appliedGains{};          // gain each band's coefficients are for
+    std::array<Biquad, NUM_BANDS> bands;
+    double state[MAX_CHANNELS][NUM_BANDS][2]{};           // z1, z2 per channel and band
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TenBandGraphicEQ)
 };

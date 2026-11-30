@@ -78,6 +78,9 @@ TEST_CASE ("VoiceManager::seedRNG is callable without crash", "[determinism][api
 // ---------------------------------------------------------------------------
 TEST_CASE ("FlamEngine::seedRNG seeds both engine and voice-manager RNGs", "[determinism][api]")
 {
+    // An engine is a juce::AudioProcessorGraph, which starts a JUCE timer: the message manager
+    // must exist first, as it always does in a plugin host.
+    const juce::ScopedJuceInitialiser_GUI juceInit;
     flam::FlamEngine engine;
     REQUIRE_NOTHROW (engine.seedRNG (42));
     REQUIRE_NOTHROW (engine.seedRNG (99));

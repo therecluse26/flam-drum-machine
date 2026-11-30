@@ -3,17 +3,28 @@
 // See LICENSE in the repository root for full license text.
 
 #include "SampleVoice.h"
+#include "SampleStreamingManager.h"
 #include "../Formats/FlamKitLoader.h"
+#include <cmath>
+#include <limits>
 
 namespace flam {
 
-SampleVoice::SampleVoice()
+namespace {
+constexpr float QUICK_RELEASE_SECONDS = 0.040f;
+constexpr juce::int64 RELEASE_MARGIN_FRAMES = 4;  // ADSR float rounding
+constexpr juce::int64 NEVER = std::numeric_limits<juce::int64>::max();
+}
+
+SampleVoice::SampleVoice(SampleStreamingManager* streamingManager, int slot)
+    : streamer(streamingManager)
+    , streamSlot(slot)
 {
-    // Default ADSR: fast attack, no hold, short decay, full sustain, short release
-    envParams.attack = 0.001f;  // 1ms attack
-    envParams.decay = 0.1f;     // 100ms decay
-    envParams.sustain = 1.0f;   // Full sustain
-    envParams.release = 0.05f;  // 50ms release
+    // Default ADSR: fast attack, short decay, full sustain, short release
+    envParams.attack = 0.001f;
+    envParams.decay = 0.1f;
+    envParams.sustain = 1.0f;
+    envParams.release = 0.05f;
 }
 
 SampleVoice::~SampleVoice() = default;
@@ -29,215 +40,148 @@ void SampleVoice::prepareToPlay(double sampleRate, int samplesPerBlock)
 
 void SampleVoice::reset()
 {
+    if (streaming && streamer != nullptr)
+        streamer->closeStream(streamSlot);
+    streaming = false;
+    ringChannels = 0;
+    releaseCacheEntry();
+
     active.store(false, std::memory_order_release);
-    playbackPosition = 0.0;
+    currentLayer = nullptr;
+    preload = nullptr;
+    numChannels = 0;
+    preloadFrames = totalFrames = 0;
+    hostPos = endHostFrame = sampleEndHostFrame = 0;
+    releaseEndHostFrame = fadeEndHostFrame = NEVER;
+    startDelay = 0;
     age = 0;
     velocity = 0.0f;
     envelope.reset();
-    lastSample[0] = lastSample[1] = 0.0f;
 
-    // Clear fade-out state
     fadingOut = false;
     fadeOutSamplesRemaining = 0;
     fadeOutTotalSamples = 1;
-
-    // Clear streaming state
-    preloadBuffer.reset();
-    streamedChunks.clear();
-    currentLayer = nullptr;
-    voiceId = -1;
-    currentStreamId = -1;
-    streamingComplete = false;
-    streamingRequested = false;
 }
 
-void SampleVoice::startNote(const SampleLayer* layer, float noteVelocity, int sampleOffset)
+void SampleVoice::finish()
 {
-    if (!layer)
+    active.store(false, std::memory_order_release);
+    if (streaming && streamer != nullptr)
+        streamer->closeStream(streamSlot);
+    streaming = false;
+    releaseCacheEntry();
+    preload = nullptr;   // may have been the cache entry, which can be freed from now on
+}
+
+void SampleVoice::releaseCacheEntry() noexcept
+{
+    if (cacheEntry != nullptr && streamer != nullptr)
+        streamer->getCache().release(cacheEntry);
+    cacheEntry = nullptr;
+}
+
+void SampleVoice::startNote(const SampleLayer& layer, float noteVelocity, int delay)
+{
+    reset();
+
+    if (!layer.preloadBuffer || layer.preloadBuffer->getNumSamples() == 0)
         return;
 
-    // Store velocity and gain from layer
+    currentLayer = &layer;
+    preload = layer.preloadBuffer.get();
+    numChannels = preload->getNumChannels();
+
+    // The file's length in host frames: every frame whose time falls inside it. The voice
+    // ends there; the converter's ring-out past the file's last frame is not played.
+    const auto ratio = RateRatio::between(layer.sourceSampleRate, targetSampleRate);
+    totalFrames = layer.totalSampleLength > 0 ? ratio.targetLengthOf(layer.totalSampleLength)
+                                              : static_cast<juce::int64>(preload->getNumSamples());
+    preloadFrames = juce::jmin(static_cast<juce::int64>(preload->getNumSamples()), totalFrames);
+
     velocity = noteVelocity;
-    gain = layer->gain;
+    gain = layer.gain;
+    startDelay = juce::jmax(0, delay);
 
-    // Reset playback state
-    playbackPosition = 0.0;
-    age = sampleOffset;
+    sampleEndHostFrame = totalFrames;
 
-    // Calculate playback rate for sample rate conversion
-    if (sourceSampleRate > 0.0)
-        playbackRate = sourceSampleRate / targetSampleRate;
-    else
-        playbackRate = 1.0;
+    if (totalFrames > preloadFrames)
+    {
+        // A converted sample may be cached whole: play it from RAM, no stream. (Every hit
+        // counts towards caching it.)
+        if (!ratio.isUnity() && streamer != nullptr)
+        {
+            cacheEntry = streamer->getCache().acquire(layer, layer.sourceSampleRate, totalFrames, numChannels);
+            if (cacheEntry != nullptr)
+            {
+                preload = &cacheEntry->audio;
+                preloadFrames = totalFrames;
+            }
+        }
 
-    // Trigger envelope
+        if (cacheEntry == nullptr)
+        {
+            ringChannels = streamer != nullptr ? juce::jmin(numChannels, streamer->getPoolChannels()) : 0;
+            streaming = ringChannels > 0
+                     && streamer->openStream(streamSlot, layer, preloadFrames, totalFrames, ringChannels);
+
+            if (!streaming)
+                sampleEndHostFrame = preloadFrames;   // no ring: play what's in RAM
+        }
+    }
+    endHostFrame = sampleEndHostFrame;
+
     envelope.noteOn();
-
-    // Mark as active
     active.store(true, std::memory_order_release);
 }
 
-void SampleVoice::stopNote(int sampleOffset)
+void SampleVoice::stopNote()
 {
-    juce::ignoreUnused(sampleOffset);
     envelope.noteOff();
+    releaseEndHostFrame = hostPos + releaseFrames(envelope.getParameters().release);
+    updatePlaybackEnd();
 }
 
 void SampleVoice::forceQuickRelease()
 {
-    // Override envelope parameters to force a 20ms release
-    // This creates a smooth crossfade when retriggering without pops
-    // 20ms gives natural overlap while still cleaning up quickly
+    // Short release for a smooth crossfade on retrigger/choke, without pops.
     juce::ADSR::Parameters fastParams = envParams;
-    fastParams.release = 0.040f;  // 40ms quick release
+    fastParams.release = QUICK_RELEASE_SECONDS;
     envelope.setParameters(fastParams);
     envelope.noteOff();
+    releaseEndHostFrame = hostPos + releaseFrames(QUICK_RELEASE_SECONDS);
+    updatePlaybackEnd();
 }
 
 void SampleVoice::beginFadeOut(int durationSamples)
 {
-    // Start a per-sample linear fade ramp applied multiplicatively on top of the
-    // ADSR. Used for voice stealing so the outgoing voice ramps to silence
-    // instead of hard-cutting. Real-time safe — no allocation.
-    const int safeLen    = juce::jmax(1, durationSamples);
-    fadeOutTotalSamples  = safeLen;
+    // Linear ramp applied multiplicatively on top of the ADSR, so a stolen voice ramps
+    // to silence instead of hard-cutting.
+    const int safeLen = juce::jmax(1, durationSamples);
+    fadeOutTotalSamples = safeLen;
     fadeOutSamplesRemaining = safeLen;
-    fadingOut            = true;
-    streamingRequested   = true;  // no new stream data needed while fading
+    fadingOut = true;
+    fadeEndHostFrame = hostPos + safeLen;
+    updatePlaybackEnd();
 }
 
-void SampleVoice::loadSampleData(const SampleLayer* layer, int newVoiceId, int newStreamId)
+juce::int64 SampleVoice::releaseFrames(float seconds) const noexcept
 {
-    if (!layer || !layer->preloadBuffer)
-        return;
-
-    // Store layer, voice ID, and stream ID
-    currentLayer = layer;
-    voiceId = newVoiceId;
-    currentStreamId = newStreamId;
-
-    // Load preload buffer
-    preloadBuffer = layer->preloadBuffer;
-    preloadSampleCount = preloadBuffer->getNumSamples();
-    sourceSampleRate = layer->sourceSampleRate;
-    totalSampleLength = layer->totalSampleLength;
-
-    // Calculate playback rate for sample rate conversion
-    if (sourceSampleRate > 0.0 && targetSampleRate > 0.0)
-        playbackRate = sourceSampleRate / targetSampleRate;
-    else
-        playbackRate = 1.0;
-
-    // Reset streaming state
-    streamedChunks.clear();
-    streamingComplete = false;
-    streamingRequested = false;
+    return static_cast<juce::int64>(std::ceil(static_cast<double>(seconds) * targetSampleRate))
+         + RELEASE_MARGIN_FRAMES;
 }
 
-void SampleVoice::appendStreamedChunk(std::shared_ptr<juce::AudioBuffer<float>> chunk, bool isLastChunk)
+void SampleVoice::updatePlaybackEnd()
 {
-    if (!chunk)
-        return;
+    endHostFrame = juce::jmin(sampleEndHostFrame, releaseEndHostFrame, fadeEndHostFrame);
 
-    streamedChunks.push_back(chunk);
-
-    if (isLastChunk)
-        streamingComplete = true;
-}
-
-bool SampleVoice::needsStreaming() const
-{
-    // Need streaming if:
-    // 1. We're active
-    // 2. There's more data to stream (not complete)
-    // 3. We haven't already requested streaming
-    // 4. We're getting close to end of preload buffer
-    if (!active.load(std::memory_order_acquire) || streamingComplete || streamingRequested)
-        return false;
-
-    const int currentPos = static_cast<int>(playbackPosition);
-    const int preloadThreshold = preloadSampleCount / 2;  // Start streaming at 50% through preload
-
-    return currentPos >= preloadThreshold;
-}
-
-void SampleVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
-                                   int startSample, int numSamples)
-{
-    if (!active.load(std::memory_order_acquire))
-        return;
-
-    if (!preloadBuffer || preloadBuffer->getNumSamples() == 0)
-    {
-        active.store(false, std::memory_order_release);
-        return;
-    }
-
-    const int numChannels = juce::jmin(outputBuffer.getNumChannels(),
-                                       preloadBuffer->getNumChannels());
-
-    for (int sample = 0; sample < numSamples; ++sample)
-    {
-        if (playbackPosition >= totalSampleLength)
-        {
-            active.store(false, std::memory_order_release);
-            break;
-        }
-
-        float envelopeValue;
-        bool  shouldStop = false;
-
-        if (fadingOut)
-        {
-            // Linear ramp from 1→0 over fadeOutTotalSamples, multiplied with ADSR.
-            // This ensures voice-stolen audio ramps to silence without a click even
-            // when the ADSR is at full sustain.
-            const float fadeMultiplier =
-                static_cast<float>(fadeOutSamplesRemaining) /
-                static_cast<float>(fadeOutTotalSamples);
-
-            if (--fadeOutSamplesRemaining <= 0)
-            {
-                fadingOut  = false;
-                shouldStop = true;
-            }
-
-            envelopeValue = envelope.getNextSample() * fadeMultiplier;
-
-            if (!envelope.isActive() && !shouldStop)
-                shouldStop = true;
-        }
-        else
-        {
-            envelopeValue = envelope.getNextSample();
-            if (!envelope.isActive())
-                shouldStop = true;
-        }
-
-        const float finalGain = gain * velocity * envelopeValue;
-
-        for (int channel = 0; channel < numChannels; ++channel)
-        {
-            const float sampleValue = readSample(channel, playbackPosition);
-            outputBuffer.addSample(channel, startSample + sample,
-                                  sampleValue * finalGain);
-        }
-
-        playbackPosition += playbackRate;
-        ++age;
-
-        if (shouldStop)
-        {
-            active.store(false, std::memory_order_release);
-            break;
-        }
-    }
+    if (streaming)
+        streamer->setStreamEnd(streamSlot, endHostFrame);
 }
 
 void SampleVoice::setEnvelopeParameters(float attack, float hold, float decay,
                                         float sustain, float release)
 {
-    juce::ignoreUnused(hold); // JUCE ADSR doesn't support hold time
+    juce::ignoreUnused(hold); // juce::ADSR has no hold stage
 
     envParams.attack = juce::jmax(0.001f, attack);
     envParams.decay = juce::jmax(0.001f, decay);
@@ -247,65 +191,168 @@ void SampleVoice::setEnvelopeParameters(float attack, float hold, float decay,
     envelope.setParameters(envParams);
 }
 
-float SampleVoice::readSample(int channel, double position) const
+// ---- Rendering ----------------------------------------------------------------------
+
+void SampleVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
+                                  int startSample, int numSamples, const RenderContext& context)
 {
-    const int posInt = static_cast<int>(position);
+    if (!active.load(std::memory_order_acquire) || numSamples <= 0 || context.gainScratch == nullptr)
+        return;
 
-    // Check if we're still in the preload buffer
-    if (posInt < preloadSampleCount)
+    // A hit triggered mid-block (direct sampleOffset) waits for its frame.
+    if (startDelay > 0)
     {
-        if (!preloadBuffer || channel >= preloadBuffer->getNumChannels())
-            return 0.0f;
-
-        const float* channelData = preloadBuffer->getReadPointer(channel);
-        const float sample0 = channelData[posInt];
-
-        // Linear interpolation
-        if (posInt + 1 < preloadSampleCount)
-        {
-            const float sample1 = channelData[posInt + 1];
-            const float fraction = static_cast<float>(position - posInt);
-            return sample0 + fraction * (sample1 - sample0);
-        }
-
-        return sample0;
+        const int skip = juce::jmin(startDelay, numSamples);
+        startDelay -= skip;
+        startSample += skip;
+        numSamples -= skip;
     }
 
-    // We're beyond preload - read from streamed chunks
-    int chunkOffset = posInt - preloadSampleCount;
-    int chunkSamplesPassed = 0;
+    const int numOut = juce::jmin(outputBuffer.getNumChannels(), numChannels);
+    static_assert(RENDER_CHUNK <= SampleStreamingManager::RING_FRAMES / 2, "a step must fit in a ring");
 
-    for (const auto& chunk : streamedChunks)
+    while (numSamples > 0)
     {
-        const int chunkSize = chunk->getNumSamples();
+        const int step = juce::jmin(numSamples, RENDER_CHUNK);
+        bool finished = false;
+        const int frames = computeGains(context.gainScratch, step, finished);
 
-        if (chunkOffset < chunkSamplesPassed + chunkSize)
+        if (frames > 0)
         {
-            // This chunk contains our sample
-            const int indexInChunk = chunkOffset - chunkSamplesPassed;
+            mix(outputBuffer, numOut, startSample, frames, context);
 
-            if (channel >= chunk->getNumChannels())
-                return 0.0f;
+            hostPos += frames;
+            age += frames;
 
-            const float* channelData = chunk->getReadPointer(channel);
-            const float sample0 = channelData[indexInChunk];
+            if (streaming)
+                streamer->setReadPosition(streamSlot, juce::jmax(preloadFrames, hostPos));
+        }
 
-            // Linear interpolation
-            if (indexInChunk + 1 < chunkSize)
+        if (finished)
+        {
+            finish();
+            return;
+        }
+
+        startSample += step;
+        numSamples -= step;
+    }
+}
+
+int SampleVoice::computeGains(float* gains, int n, bool& finished)
+{
+    int frames = 0;
+    for (; frames < n; ++frames)
+    {
+        if (hostPos + frames >= endHostFrame)
+        {
+            finished = true;
+            break;
+        }
+
+        float envelopeValue;
+        bool shouldStop = false;
+
+        if (fadingOut)
+        {
+            const float fadeMultiplier = static_cast<float>(fadeOutSamplesRemaining)
+                                       / static_cast<float>(fadeOutTotalSamples);
+            if (--fadeOutSamplesRemaining <= 0)
             {
-                const float sample1 = channelData[indexInChunk + 1];
-                const float fraction = static_cast<float>(position - posInt);
-                return sample0 + fraction * (sample1 - sample0);
+                fadingOut = false;
+                shouldStop = true;
             }
 
-            return sample0;
+            envelopeValue = envelope.getNextSample() * fadeMultiplier;
+            if (!envelope.isActive())
+                shouldStop = true;
+        }
+        else
+        {
+            envelopeValue = envelope.getNextSample();
+            if (!envelope.isActive())
+                shouldStop = true;
         }
 
-        chunkSamplesPassed += chunkSize;
+        gains[frames] = gain * velocity * envelopeValue;
+
+        if (shouldStop)
+        {
+            ++frames;   // this frame still sounds
+            finished = true;
+            break;
+        }
+    }
+    return frames;
+}
+
+juce::int64 SampleVoice::availableEnd(juce::int64 frameEnd, const RenderContext& context)
+{
+    if (!streaming)
+        return preloadFrames;
+
+    const auto available = context.nonRealtime ? streamer->waitForFrames(streamSlot, frameEnd, context.deadlineMs)
+                                               : streamer->getAvailableEnd(streamSlot);
+    if (available < frameEnd)
+        streamer->reportUnderrun();   // the gap plays as silence; the tail stays in time
+    return juce::jmax(preloadFrames, available);
+}
+
+namespace {
+
+/** dest[i] += src[i] * gains[i], with the product and the sum each rounded on their own.
+
+    Not juce::FloatVectorOperations::addWithMultiply: its vector body, its scalar tail and
+    (on macOS) vDSP need not round alike, so a sample's value would depend on where a host
+    block boundary happened to fall. This file is built with floating-point contraction
+    off (see CMakeLists.txt), which keeps every element's result the same however the
+    compiler vectorises the loop. The buffers never overlap. */
+inline void addScaled(float* __restrict dest, const float* __restrict src,
+                      const float* __restrict gains, int count) noexcept
+{
+    for (int i = 0; i < count; ++i)
+        dest[i] += src[i] * gains[i];
+}
+
+} // namespace
+
+void SampleVoice::mix(juce::AudioBuffer<float>& out, int numOut, int outStart, int n,
+                      const RenderContext& context)
+{
+    const float* gains = context.gainScratch;
+    const juce::int64 first = hostPos;
+    const juce::int64 end = hostPos + n;
+
+    // RAM-resident head
+    const juce::int64 preloadEnd = juce::jmin(end, preloadFrames);
+    if (first < preloadEnd)
+    {
+        const int count = static_cast<int>(preloadEnd - first);
+        for (int ch = 0; ch < numOut; ++ch)
+            addScaled(out.getWritePointer(ch, outStart),
+                      preload->getReadPointer(ch, static_cast<int>(first)), gains, count);
     }
 
-    // Sample not available yet (still streaming) - return silence
-    return 0.0f;
+    // Streamed remainder, one span per contiguous ring region
+    const juce::int64 ringFirst = juce::jmax(first, preloadFrames);
+    if (ringFirst >= end)
+        return;
+
+    const juce::int64 ringEnd = juce::jmin(end, availableEnd(end, context));
+    const int numRing = juce::jmin(numOut, ringChannels);
+
+    for (juce::int64 frame = ringFirst; frame < ringEnd;)
+    {
+        const int index = SampleStreamingManager::ringIndex(frame);
+        const int count = static_cast<int>(juce::jmin(ringEnd - frame,
+                                                      static_cast<juce::int64>(SampleStreamingManager::RING_FRAMES - index)));
+        const int offset = static_cast<int>(frame - first);
+
+        for (int ch = 0; ch < numRing; ++ch)
+            addScaled(out.getWritePointer(ch, outStart + offset),
+                      streamer->getRingChannel(streamSlot, ch) + index, gains + offset, count);
+        frame += count;
+    }
 }
 
 } // namespace flam

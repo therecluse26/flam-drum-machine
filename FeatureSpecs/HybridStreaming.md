@@ -12,6 +12,21 @@ Implement memory-efficient hybrid streaming system that keeps RAM usage at 50-10
 
 ---
 
+## As Built (v1.0 engine)
+
+The code below this section is the original design sketch (`HybridStreamingLoader`, smart caching, FIFO queues). What shipped is simpler; it lives in `SampleStreamingManager`, `SampleRateConverter`, `ConvertedSampleCache`, `SampleVoice` and `VoiceManager` (see ARCHITECTURE.md §3–5).
+
+- **Preload:** the first 100 ms (`PRELOAD_MS`) of every layer, in host frames, is read into `SampleLayer::preloadBuffer` on the kit-load thread. A file at another rate than the host's is converted there with the best tier. Samples no longer than that never stream. A host rate change rebuilds every preload on the same thread, replacing them one layer at a time; the kit is silent until the rebuild publishes. `isKitLoaded()` reads false from the moment a load, clear or rebuild is requested until it publishes.
+- **Rings:** a fixed pool of per-voice read-ahead rings, one per voice slot (136), each `RING_FRAMES = 16384` host frames (~370 ms at 44.1 kHz) × the kit's widest streamed channel count. Memory: 64 KiB per channel per voice, so 832 KiB per voice and 110.5 MiB for a 13-channel kit, 17 MiB for stereo. Allocated once per kit width on the kit-load thread, never on the audio thread; pages are touched only by slots that stream.
+- **Disk workers:** two threads fill rings ahead of each playhead, each claiming the voice with the least buffered time first, in writes of 1024–4096 frames. They write only frames the voice will play: they stop at the sample end, and a choke, retrigger or steal lowers that end to the fade. Late frames are skipped, not queued. They share one pool of at most 32 open sample files per instance (LRU; `MAX_OPEN_FILES` gives the reasoning). A file that fails to open or read is retried with backoff (20 ms doubling to 1 s), not given up. Idle, the workers back off from 2 to 16 ms (1 s with no kit).
+- **Rate conversion:** when a file's rate differs from the host's, the worker reads the source frames a chunk needs and converts them into the ring at the host rate (polyphase windowed sinc; `realtime` tier live, `best` tier non-realtime, latched per stream when it opens). The converter is stateless, so the tail continues the preload sample-exactly; a realtime tail crossfades from the best tier over its first 1024 frames. Matched rates take the plain read, unchanged.
+- **Converted-sample cache:** whole converted samples for the most-hit layers (32 MiB by default, an entry at most a quarter of it), filled by worker 0 when no ring needs data. A cached hit plays from RAM and opens no stream. A fill whose file fails is retried after 1 s; a kit or rate change retires the cache, and a fill begun before it is never published. Only for samples at another rate; it is the only smart caching that shipped (at matched rates every hit plays its preload and streams the rest).
+- **Audio thread:** reads the preload (or the cache entry), then ring frames below the slot's published write head, and only copies with gain: no interpolation. No allocation, free, blocking lock or file I/O. In realtime mode, frames that haven't arrived play as silence and the rest of the hit stays time-aligned; each shortfall increments an atomic underrun counter (`FlamEngine::getStreamUnderrunCount()`).
+- **Non-realtime (bounce):** `FlamEngine::setNonRealtime(true)` makes the renderer wait for each frame, so the output is complete and identical at any block size. The plugin sets the engine's render mode from its own per-block verdict (`KitLifecycle::blockRendersOffline`), not directly from the host's `isNonRealtime()`; `flam-render` sets it to true and also sets offline mode, which preloads whole samples up to 30 s. Each wait is bounded: a block first waits, holding no lock, for a kit load or rate rebuild in progress (`setNonRealtimeKitWaitMs()`, default 120 s, 0 disables it; it gives up once per request), then all of its disk waits share one deadline (60 s), so a stalled disk costs a block one timeout however many voices wait, and a timed-out stream isn't waited for again. A stream whose file failed 8 times in a row (about 2.3 s) plays silence. A pad hit from the UI while a bounce waits for the disk is dropped and counted, not deferred: it would land at an arbitrary point of the bounce. Real-time rendering never waits.
+- **Measured** (Release, Ryzen 7840HS, paced 256-frame blocks, 13-channel voices): 44.1 → 48 kHz costs ~1.3% of a core per ringing voice (64 voices: 0.89 cores; 128 voices: 1.67 cores on two workers, no underruns; one worker underruns past ~75 voices). Matched rates: 0.12% per voice. Pre-converted 48 kHz kit variants would cut the converted case to the matched figure but are not needed for default polyphony.
+
+---
+
 ## Technical Requirements
 
 ### Core Functionality
@@ -542,17 +557,18 @@ void SampleVoice::renderNextBlock(AudioBuffer<float>& output, int startSample, i
 
 ## Real-Time Safety Constraints
 
-- **Audio Thread:**
-  - ✅ `getPreloadedAttack()` - lock-free read
-  - ✅ `requestStreamingBuffer()` - lock-free FIFO operations
-  - ✅ `releaseStreamingBuffer()` - lock-free FIFO write
-  - ✅ Read from streaming circular buffer - atomic reads only
-  - ❌ **No file I/O, no allocations, no locks**
+- **Audio Thread** (as built):
+  - ✅ Preload and ring reads, gated by the slot's atomic write head
+  - ✅ Opening, limiting and closing a stream: atomic stores only
+  - ✅ Only `voiceLock` (a SpinLock shared with UI pad triggers and kit publishing, none of which allocate or do I/O under it; a pad only tries it)
+  - ❌ **No file I/O, no allocations, no blocking locks** (except the deliberate, bounded waits in non-realtime mode)
+  - `tests/engine_streaming_test.cpp` asserts zero heap calls inside `processBlock()`, and, through `Source/Core/RealtimeProbe.h` (test builds only), zero blocking waits and zero file opens in real-time rendering
 
-- **Background Thread:**
+- **Disk Workers:**
   - Disk I/O allowed (reading WAV files)
-  - Allocation allowed during kit load
-  - Lock-free communication with audio thread via FIFO queues
+  - Allocation allowed (reader cache, conversion scratch, cache entries); ring pool and converter tables are allocated on the kit-load thread
+  - Publishes ring data with a release CAS on the slot's write head
+  - Touches the cache's published table only through `voiceLock.tryEnter()`, never waiting for the audio thread
 
 ---
 
@@ -563,14 +579,14 @@ void SampleVoice::renderNextBlock(AudioBuffer<float>& output, int startSample, i
    - Start streaming before voice actually triggers
    - Reduces likelihood of underruns
 
-2. **Buffer Sizing**
-   - Circular buffer size: 8192 frames (185ms @ 44.1kHz)
+2. **Buffer Sizing** (as built)
+   - Ring size: 16384 frames per voice (~370 ms @ 44.1 kHz) on top of the 100 ms preload
    - Provides cushion for disk I/O latency
    - Trade-off: larger buffers = more RAM, less underruns
 
-3. **File Handle Pooling**
-   - Keep WAV file handles open for frequently accessed samples
-   - Reduces open/close overhead on streaming thread
+3. **File Handle Pooling** (as built)
+   - One pool per instance, shared by the disk workers: at most 32 sample files open, idle ones evicted least recently used first
+   - Saves re-opening (tens of microseconds) without letting 128 voices hold 128 descriptors
 
 ---
 

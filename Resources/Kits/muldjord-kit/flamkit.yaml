@@ -1,6 +1,7 @@
 # ============================================================================
 # MuldjordKit (FreePats edition) — FlamKit kit definition
 # ============================================================================
+formatVersion: 1
 name: "MuldjordKit"
 author: "Lars Muldjord (recorded 2009–2010, Sepulchrum sessions); FreePats stereo edition assembled by Roberto (roberto@zenvoid.org)"
 description: >-

@@ -11,6 +11,11 @@
 
 namespace flam {
 
+// The flamkit.yaml schema version (top-level `formatVersion`). FlamKitLoader reads
+// files of this version and older, and saveKit() always writes this version.
+// See FeatureSpecs/FlamKitFormat.md for when it is bumped.
+inline constexpr int FLAMKIT_FORMAT_VERSION = 1;
+
 struct SampleLayer
 {
     juce::File sampleFile;
@@ -19,13 +24,11 @@ struct SampleLayer
     float gain{1.0f};
     int roundRobinGroup{0};
 
-    // Hybrid streaming: preload buffer + metadata
-    std::shared_ptr<juce::AudioBuffer<float>> preloadBuffer;  // First PRELOAD_MS (100ms) cached in RAM
+    // Runtime, filled by the kit loader (not persisted). Hybrid streaming: the first
+    // PRELOAD_MS (100 ms) lives in RAM; the disk thread streams the rest per voice.
+    std::shared_ptr<juce::AudioBuffer<float>> preloadBuffer;
     double sourceSampleRate{44100.0};
     juce::int64 totalSampleLength{0};  // Total length of full sample file
-
-    // Legacy full-buffer loading (will be removed after migration)
-    std::shared_ptr<juce::AudioBuffer<float>> loadedSampleBuffer;
 };
 
 struct Articulation
@@ -59,6 +62,9 @@ struct DrumPiece
 
 struct DrumKit
 {
+    // Schema version the kit file declared (1 when the key is absent).
+    int formatVersion{FLAMKIT_FORMAT_VERSION};
+
     juce::String name;
     juce::String author;
     juce::String version;
@@ -101,18 +107,30 @@ public:
     FlamKitLoader();
     ~FlamKitLoader();
     
+    // Sample and cover paths in the returned kit are absolute.
     std::unique_ptr<DrumKit> loadKit(const juce::File& kitFile);
+
+    // Writes `formatVersion: FLAMKIT_FORMAT_VERSION`. Each sample/cover file inside
+    // kitFile's directory tree is written relative to it with '/' separators, so the
+    // kit folder can be moved or shared. A file outside that tree is written as an
+    // absolute path (the kit still loads on this machine but breaks if moved) and
+    // is listed in getNonPortablePaths().
     bool saveKit(const DrumKit& kit, const juce::File& kitFile);
-    
+
     juce::String getLastError() const { return lastError; }
-    
+
+    // Files the last saveKit() call had to write as absolute paths.
+    const juce::Array<juce::File>& getNonPortablePaths() const { return nonPortablePaths; }
+
 private:
     juce::String lastError;
-    
+    juce::Array<juce::File> nonPortablePaths;
+
     std::unique_ptr<DrumKit> parseYamlKit(const juce::String& content, const juce::File& kitFile);
 
-    juce::String serializeKitToYaml(const DrumKit& kit);
-    
+    juce::String serializeKitToYaml(const DrumKit& kit, const juce::File& kitFile);
+    juce::String pathForKitFile(const juce::File& file, const juce::File& kitDirectory);
+
     bool validateKit(const DrumKit& kit);
     juce::File resolveRelativePath(const juce::File& kitFile, const juce::String& relativePath);
     

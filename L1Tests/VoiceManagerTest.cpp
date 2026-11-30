@@ -86,6 +86,8 @@ public:
         testRoundRobinAvoidsImmediateRepetition();
         testVoiceStealFadeOutNoContinuity();
         testUncoveredVelocityPlaysNearestLayer();
+        testTriggerOffsetDelaysOnset();
+        testReleaseNoteIsExplicitOnly();
     }
 
 private:
@@ -109,7 +111,7 @@ private:
         kit->settings.useRoundRobin = false;
 
         vm.loadKit(std::move(kit));
-        juce::Thread::sleep(30);  // let background loader thread run (it skips absent files)
+        vm.waitForKitLoaded();  // the loader skips absent files; synthetic preloads stay
 
         expectEquals(vm.getPolyphony(), 32);
         expect(!vm.isRoundRobinEnabled());
@@ -125,7 +127,7 @@ private:
 
         auto kit = makeSyntheticKit(1, -1, false, 8);
         vm.loadKit(std::move(kit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         vm.clearKit();
         expectEquals(vm.getRequiredChannelCount(), 2);
@@ -141,7 +143,7 @@ private:
 
         auto kit = makeSyntheticKit(1, -1, false, 8);
         vm.loadKit(std::move(kit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         // The synthetic preload buffer has 8 channels → should report 8
         expectEquals(vm.getRequiredChannelCount(), 8);
@@ -157,7 +159,7 @@ private:
         vm.prepareToPlay(44100.0, 512);
 
         vm.loadKit(makeSyntheticKit());
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         expectEquals(vm.getActiveVoiceCount(), 0);
         vm.triggerNote(36, 0.8f, 0);
@@ -175,7 +177,7 @@ private:
 
         // Single-piece kit: many triggers on the same MIDI note
         vm.loadKit(makeSyntheticKit(1));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         vm.setPolyphony(2);
 
@@ -188,7 +190,7 @@ private:
         auto multiKit = makeSyntheticKit(4);
         multiKit->settings.maxPolyphony = 2;
         vm.loadKit(std::move(multiKit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         vm.triggerNote(36, 0.8f, 0);
         vm.triggerNote(37, 0.8f, 0);
@@ -242,7 +244,7 @@ private:
         kit->pieces.push_back(makeHHPiece(46, 0));  // Open HH — same choke group
 
         vm.loadKit(std::move(kit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         vm.triggerNote(42, 0.8f, 0);   // Open hi-hat fires
         expectEquals(vm.getActiveVoiceCount(), 1, "One voice active after first trigger");
@@ -291,7 +293,7 @@ private:
         auto multiKit = makeSyntheticKit(3, -1, false, 2);
         multiKit->settings.maxPolyphony = 2;
         vm.loadKit(std::move(multiKit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         // Fill polyphony: note 36 then 37
         vm.triggerNote(36, 0.8f, 0);
@@ -334,7 +336,7 @@ private:
 
         // Kit with 3 layers for MIDI note 36 — enables round-robin selection
         vm.loadKit(makeSyntheticKit(1, -1, /*multiRR=*/true));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         // Track which layer is used each hit by observing rendered output amplitude.
         // Layers have the same content here, so we instead verify that the VoiceManager
@@ -383,7 +385,7 @@ private:
         layers.push_back(makeDcLayer(0.0f, 0.4f, 0.5f));
         layers.push_back(makeDcLayer(0.6f, 1.0f, -0.5f));
         vm.loadKit(std::move(kit));
-        juce::Thread::sleep(30);
+        vm.waitForKitLoaded();
 
         // Retriggering a note releases its previous voice over 40 ms (SampleVoice::
         // forceQuickRelease), so measure the 8th block (~90 ms) after each hit, once
@@ -407,6 +409,52 @@ private:
         expect(outputAfterHit(0.90f) < 0.0f, "0.90 is inside the hard layer");
         expect(outputAfterHit(0.42f) > 0.0f, "0.42 is uncovered and nearest the soft layer");
         expect(outputAfterHit(0.58f) < 0.0f, "0.58 is uncovered and nearest the hard layer");
+
+        vm.releaseResources();
+    }
+
+    void testTriggerOffsetDelaysOnset()
+    {
+        beginTest("triggerNote() sampleOffset delays the onset by exactly that many frames");
+        VoiceManager vm;
+        vm.prepareToPlay(44100.0, 512);
+        vm.loadKit(makeSyntheticKit());
+        vm.waitForKitLoaded();
+
+        constexpr int offset = 100;
+        vm.triggerNote(36, 1.0f, offset);
+
+        juce::AudioBuffer<float> buf(2, 512);
+        buf.clear();
+        vm.renderNextBlock(buf, 0, 512);
+
+        // The synthetic sine starts at sin(0) = 0, so frame `offset` is still silent.
+        expectEquals(buf.getMagnitude(0, 0, offset + 1), 0.0f, "silent before the offset");
+        expect(buf.getSample(0, offset + 1) != 0.0f, "sounds right after the offset");
+
+        vm.releaseResources();
+    }
+
+    void testReleaseNoteIsExplicitOnly()
+    {
+        beginTest("Hits are one-shot: they outlive note-off time unless releaseNote() is called");
+        VoiceManager vm;
+        vm.prepareToPlay(44100.0, 512);
+        vm.loadKit(makeSyntheticKit(2));
+        vm.waitForKitLoaded();
+
+        vm.triggerNote(36, 0.8f, 0);
+        vm.triggerNote(37, 0.8f, 0);
+        vm.releaseNote(37, 0);   // explicit API: ADSR release (50 ms)
+
+        juce::AudioBuffer<float> buf(2, 512);
+        for (int block = 0; block < 10; ++block)   // ~116 ms
+        {
+            buf.clear();
+            vm.renderNextBlock(buf, 0, 512);
+        }
+
+        expectEquals(vm.getActiveVoiceCount(), 1, "only the released note has stopped");
 
         vm.releaseResources();
     }

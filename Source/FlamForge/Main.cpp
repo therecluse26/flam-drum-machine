@@ -394,7 +394,28 @@ static int runSelfTest()
             const int64_t segStart = breakpoints[(size_t) i];
             const auto& h = seg.hits[(size_t) i];
 
-            for (int s = kFadeSmp; s < h.audio.getNumSamples(); s += 97)  // sparse check
+            // The extractor's default fade-out covers the last 5% of the segment
+            // (clamped to 2..200 ms), so the tail is deliberately not the source.
+            const int    len        = h.audio.getNumSamples();
+            const double segDurMs   = (double) len / (double) kSR * 1000.0;
+            const int    fadeOutSmp = (int) std::round (juce::jlimit (2.0, 200.0, segDurMs * 0.05)
+                                                        * (double) kSR / 1000.0);
+            const int    unfadedEnd = len - juce::jmin (fadeOutSmp, len);
+
+            // Fade-out: the last sample of every hit must be exactly 0.
+            for (int ch = 0; ch < kNCh; ++ch)
+            {
+                const float last = h.audio.getSample (ch, len - 1);
+                if (std::abs (last) > 1.0e-6f)
+                {
+                    say ("FAIL: hit " + juce::String (i) + " ch" + juce::String (ch)
+                         + " last sample=" + juce::String (last) + " expected 0 (fade-out)");
+                    segDir.deleteRecursively();
+                    return 1;
+                }
+            }
+
+            for (int s = kFadeSmp; s < unfadedEnd; s += 97)  // sparse check
             {
                 for (int ch = 0; ch < kNCh; ++ch)
                 {

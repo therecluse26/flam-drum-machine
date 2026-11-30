@@ -7,6 +7,38 @@
 
 namespace flam {
 
+namespace {
+
+constexpr int kNumSaturationModes = 3;  // SaturationProcessor::Tape / Tube / Digital
+
+int clampSaturationMode(int mode)
+{
+    return juce::jlimit(0, kNumSaturationModes - 1, mode);
+}
+
+// Values read back from a saved ValueTree are untrusted: a hand-edited or corrupt session can
+// hold non-numeric text or inf/NaN. Fall back to the default instead of feeding NaN to the DSP.
+float readFloat(const juce::ValueTree& tree, const juce::Identifier& name, float fallback)
+{
+    if (!tree.hasProperty(name))
+        return fallback;
+
+    const double value = tree.getProperty(name);
+    return std::isfinite(value) ? static_cast<float>(value) : fallback;
+}
+
+int readInt(const juce::ValueTree& tree, const juce::Identifier& name, int fallback)
+{
+    return tree.hasProperty(name) ? static_cast<int>(tree.getProperty(name)) : fallback;
+}
+
+bool readBool(const juce::ValueTree& tree, const juce::Identifier& name, bool fallback)
+{
+    return tree.hasProperty(name) ? static_cast<bool>(tree.getProperty(name)) : fallback;
+}
+
+} // namespace
+
 Mixer::Mixer()
 {
     // Initialize with sensible defaults
@@ -19,19 +51,28 @@ Mixer::Mixer()
 
 void Mixer::setNumChannels(int numChannels, const std::vector<juce::String>& channelNames)
 {
+    numChannels = juce::jlimit(0, maxChannels, numChannels);
+
+    const juce::ScopedWriteLock sl(channelsLock);
+
     channels.clear();
     channels.reserve(static_cast<size_t>(numChannels));
 
     for (int i = 0; i < numChannels; ++i)
     {
         auto strip = std::make_unique<ChannelStrip>();
-        strip->name = (i < static_cast<int>(channelNames.size())) ? channelNames[i] : "Channel " + juce::String(i + 1);
+        const auto index = static_cast<size_t>(i);
+        strip->name = (index < channelNames.size()) ? channelNames[index] : "Channel " + juce::String(i + 1);
         channels.push_back(std::move(strip));
     }
+
+    numChannelsCached.store(numChannels);
 }
 
 void Mixer::prepareToPlay(double sampleRate, int maximumBlockSize)
 {
+    const juce::ScopedWriteLock sl(channelsLock);
+
     currentSampleRate = sampleRate;
     maxBlockSize = maximumBlockSize;
 
@@ -65,18 +106,20 @@ void Mixer::prepareToPlay(double sampleRate, int maximumBlockSize)
 
 void Mixer::setChannelOutput(int channelIndex, OutputDestination output)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
+    // Out-of-range destinations (e.g. from a corrupt session) would index past the output
+    // buses in routeChannelToBus(); fall back to the Main Mix instead.
+    int dest = static_cast<int>(output);
+    if (dest < static_cast<int>(OutputDestination::MainMix) || dest > static_cast<int>(OutputDestination::Bus16))
+        dest = static_cast<int>(OutputDestination::MainMix);
 
-    channels[channelIndex]->outputDestination.store(static_cast<int>(output));
+    withChannel(channelIndex, [dest](ChannelStrip& ch) { ch.outputDestination.store(dest); });
 }
 
 Mixer::OutputDestination Mixer::getChannelOutput(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return OutputDestination::MainMix;
-
-    return static_cast<OutputDestination>(channels[channelIndex]->outputDestination.load());
+    return readChannel(channelIndex, OutputDestination::MainMix, [](const ChannelStrip& ch) {
+        return static_cast<OutputDestination>(ch.outputDestination.load());
+    });
 }
 
 // ============================================================================
@@ -84,69 +127,49 @@ Mixer::OutputDestination Mixer::getChannelOutput(int channelIndex) const
 
 void Mixer::setChannelVolume(int channelIndex, float volumeDb)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
     volumeDb = juce::jlimit(-96.0f, 6.0f, volumeDb);
-    channels[channelIndex]->volumeDb.store(volumeDb);
-    channels[channelIndex]->volumeGain.store(dbToGain(volumeDb));
+    const float gain = dbToGain(volumeDb);
+
+    withChannel(channelIndex, [volumeDb, gain](ChannelStrip& ch) {
+        ch.volumeDb.store(volumeDb);
+        ch.volumeGain.store(gain);
+    });
 }
 
 float Mixer::getChannelVolume(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->volumeDb.load();
+    return readChannel(channelIndex, 0.0f, [](const ChannelStrip& ch) { return ch.volumeDb.load(); });
 }
 
 void Mixer::setChannelPan(int channelIndex, float pan)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
     pan = juce::jlimit(-1.0f, 1.0f, pan);
-    channels[channelIndex]->pan.store(pan);
+    withChannel(channelIndex, [pan](ChannelStrip& ch) { ch.pan.store(pan); });
 }
 
 float Mixer::getChannelPan(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->pan.load();
+    return readChannel(channelIndex, 0.0f, [](const ChannelStrip& ch) { return ch.pan.load(); });
 }
 
 void Mixer::setChannelSolo(int channelIndex, bool solo)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->solo.store(solo);
+    withChannel(channelIndex, [solo](ChannelStrip& ch) { ch.solo.store(solo); });
 }
 
 bool Mixer::isChannelSolo(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return false;
-
-    return channels[channelIndex]->solo.load();
+    return readChannel(channelIndex, false, [](const ChannelStrip& ch) { return ch.solo.load(); });
 }
 
 void Mixer::setChannelMute(int channelIndex, bool mute)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->mute.store(mute);
+    withChannel(channelIndex, [mute](ChannelStrip& ch) { ch.mute.store(mute); });
 }
 
 bool Mixer::isChannelMute(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return false;
-
-    return channels[channelIndex]->mute.load();
+    return readChannel(channelIndex, false, [](const ChannelStrip& ch) { return ch.mute.load(); });
 }
 
 // ============================================================================
@@ -154,34 +177,22 @@ bool Mixer::isChannelMute(int channelIndex) const
 
 void Mixer::setChannelEQEnabled(int channelIndex, bool enabled)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->eq.setEnabled(enabled);
+    withChannel(channelIndex, [enabled](ChannelStrip& ch) { ch.eq.setEnabled(enabled); });
 }
 
 bool Mixer::isChannelEQEnabled(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return false;
-
-    return channels[channelIndex]->eq.isEnabled();
+    return readChannel(channelIndex, false, [](const ChannelStrip& ch) { return ch.eq.isEnabled(); });
 }
 
 void Mixer::setChannelEQBandGain(int channelIndex, int bandIndex, float gainDb)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->eq.setBandGain(bandIndex, gainDb);
+    withChannel(channelIndex, [bandIndex, gainDb](ChannelStrip& ch) { ch.eq.setBandGain(bandIndex, gainDb); });
 }
 
 float Mixer::getChannelEQBandGain(int channelIndex, int bandIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->eq.getBandGain(bandIndex);
+    return readChannel(channelIndex, 0.0f, [bandIndex](const ChannelStrip& ch) { return ch.eq.getBandGain(bandIndex); });
 }
 
 // ============================================================================
@@ -189,50 +200,33 @@ float Mixer::getChannelEQBandGain(int channelIndex, int bandIndex) const
 
 void Mixer::setChannelSaturationEnabled(int channelIndex, bool enabled)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->saturation.setEnabled(enabled);
+    withChannel(channelIndex, [enabled](ChannelStrip& ch) { ch.saturation.setEnabled(enabled); });
 }
 
 bool Mixer::isChannelSaturationEnabled(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return false;
-
-    return channels[channelIndex]->saturation.isEnabled();
+    return readChannel(channelIndex, false, [](const ChannelStrip& ch) { return ch.saturation.isEnabled(); });
 }
 
 void Mixer::setChannelSaturationAmount(int channelIndex, float amount)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->saturation.setAmount(amount);
+    withChannel(channelIndex, [amount](ChannelStrip& ch) { ch.saturation.setAmount(amount); });
 }
 
 float Mixer::getChannelSaturationAmount(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->saturation.getAmount();
+    return readChannel(channelIndex, 0.0f, [](const ChannelStrip& ch) { return ch.saturation.getAmount(); });
 }
 
 void Mixer::setChannelSaturationMode(int channelIndex, int mode)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->saturation.setMode(static_cast<SaturationProcessor::Mode>(mode));
+    const auto safeMode = static_cast<SaturationProcessor::Mode>(clampSaturationMode(mode));
+    withChannel(channelIndex, [safeMode](ChannelStrip& ch) { ch.saturation.setMode(safeMode); });
 }
 
 int Mixer::getChannelSaturationMode(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0;
-
-    return static_cast<int>(channels[channelIndex]->saturation.getMode());
+    return readChannel(channelIndex, 0, [](const ChannelStrip& ch) { return static_cast<int>(ch.saturation.getMode()); });
 }
 
 // ============================================================================
@@ -240,98 +234,62 @@ int Mixer::getChannelSaturationMode(int channelIndex) const
 
 void Mixer::setChannelCompressorEnabled(int channelIndex, bool enabled)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setEnabled(enabled);
+    withChannel(channelIndex, [enabled](ChannelStrip& ch) { ch.compressor.setEnabled(enabled); });
 }
 
 bool Mixer::isChannelCompressorEnabled(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return false;
-
-    return channels[channelIndex]->compressor.isEnabled();
+    return readChannel(channelIndex, false, [](const ChannelStrip& ch) { return ch.compressor.isEnabled(); });
 }
 
 void Mixer::setChannelCompressorThreshold(int channelIndex, float thresholdDb)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setThreshold(thresholdDb);
+    withChannel(channelIndex, [thresholdDb](ChannelStrip& ch) { ch.compressor.setThreshold(thresholdDb); });
 }
 
 float Mixer::getChannelCompressorThreshold(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return -10.0f;
-
-    return channels[channelIndex]->compressor.getThreshold();
+    return readChannel(channelIndex, -10.0f, [](const ChannelStrip& ch) { return ch.compressor.getThreshold(); });
 }
 
 void Mixer::setChannelCompressorRatio(int channelIndex, float ratio)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setRatio(ratio);
+    withChannel(channelIndex, [ratio](ChannelStrip& ch) { ch.compressor.setRatio(ratio); });
 }
 
 float Mixer::getChannelCompressorRatio(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 4.0f;
-
-    return channels[channelIndex]->compressor.getRatio();
+    return readChannel(channelIndex, 4.0f, [](const ChannelStrip& ch) { return ch.compressor.getRatio(); });
 }
 
 void Mixer::setChannelCompressorAttack(int channelIndex, float attackMs)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setAttack(attackMs);
+    withChannel(channelIndex, [attackMs](ChannelStrip& ch) { ch.compressor.setAttack(attackMs); });
 }
 
 float Mixer::getChannelCompressorAttack(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 5.0f;
-
-    return channels[channelIndex]->compressor.getAttack();
+    return readChannel(channelIndex, 5.0f, [](const ChannelStrip& ch) { return ch.compressor.getAttack(); });
 }
 
 void Mixer::setChannelCompressorRelease(int channelIndex, float releaseMs)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setRelease(releaseMs);
+    withChannel(channelIndex, [releaseMs](ChannelStrip& ch) { ch.compressor.setRelease(releaseMs); });
 }
 
 float Mixer::getChannelCompressorRelease(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 100.0f;
-
-    return channels[channelIndex]->compressor.getRelease();
+    return readChannel(channelIndex, 100.0f, [](const ChannelStrip& ch) { return ch.compressor.getRelease(); });
 }
 
 void Mixer::setChannelCompressorMakeupGain(int channelIndex, float gainDb)
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    channels[channelIndex]->compressor.setMakeupGain(gainDb);
+    withChannel(channelIndex, [gainDb](ChannelStrip& ch) { ch.compressor.setMakeupGain(gainDb); });
 }
 
 float Mixer::getChannelCompressorMakeupGain(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->compressor.getMakeupGain();
+    return readChannel(channelIndex, 0.0f, [](const ChannelStrip& ch) { return ch.compressor.getMakeupGain(); });
 }
 
 // ============================================================================
@@ -388,7 +346,7 @@ float Mixer::getMasterSaturationAmount() const
 
 void Mixer::setMasterSaturationMode(int mode)
 {
-    masterSaturation.setMode(static_cast<SaturationProcessor::Mode>(mode));
+    masterSaturation.setMode(static_cast<SaturationProcessor::Mode>(clampSaturationMode(mode)));
 }
 
 int Mixer::getMasterSaturationMode() const
@@ -709,17 +667,15 @@ void Mixer::routeChannelToBus(
 
 float Mixer::getChannelPeakLevel(int channelIndex) const
 {
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return 0.0f;
-
-    return channels[channelIndex]->peakLevel.load();
+    return readChannel(channelIndex, 0.0f, [](const ChannelStrip& ch) { return ch.peakLevel.load(); });
 }
 
 void Mixer::resetClipIndicators()
 {
-    for (auto& channel : channels)
     {
-        channel->clipped.store(false);
+        const juce::ScopedReadLock sl(channelsLock);
+        for (auto& channel : channels)
+            channel->clipped.store(false);
     }
 
     masterClipped.store(false);
@@ -731,7 +687,7 @@ void Mixer::resetClipIndicators()
 int Mixer::getNumRequiredOutputBuses() const
 {
     // Main Mix (stereo) + one mono bus per channel
-    return 1 + static_cast<int>(channels.size());
+    return 1 + getNumChannels();
 }
 
 juce::String Mixer::getBusName(int busIndex) const
@@ -739,11 +695,8 @@ juce::String Mixer::getBusName(int busIndex) const
     if (busIndex == 0)
         return "Main Mix";
 
-    const int channelIndex = busIndex - 1;
-    if (channelIndex >= 0 && channelIndex < static_cast<int>(channels.size()))
-        return channels[channelIndex]->name;
-
-    return "Bus " + juce::String(busIndex);
+    return readChannel(busIndex - 1, "Bus " + juce::String(busIndex),
+                       [](const ChannelStrip& ch) { return ch.name; });
 }
 
 // ============================================================================
@@ -778,7 +731,9 @@ juce::ValueTree Mixer::getState() const
     state.setProperty("masterLimiterThreshold", masterLimiter.getThreshold(), nullptr);
     state.setProperty("masterLimiterRelease", masterLimiter.getRelease(), nullptr);
 
-    // Channel states
+    // Channel states — one consistent snapshot of the channel list
+    const juce::ScopedReadLock sl(channelsLock);
+
     for (size_t i = 0; i < channels.size(); ++i)
     {
         juce::ValueTree channelState("Channel");
@@ -821,66 +776,95 @@ void Mixer::setState(const juce::ValueTree& state)
         return;
 
     // Restore master settings
-    setMasterVolume(state.getProperty("masterVolume", 0.0f));
-    setMasterEQEnabled(state.getProperty("masterEQEnabled", false));
+    setMasterVolume(readFloat(state, "masterVolume", 0.0f));
+    setMasterEQEnabled(readBool(state, "masterEQEnabled", false));
 
     for (int band = 0; band < TenBandGraphicEQ::NUM_BANDS; ++band)
     {
         juce::String bandProp = "masterEQBand" + juce::String(band);
-        setMasterEQBandGain(band, state.getProperty(bandProp, 0.0f));
+        setMasterEQBandGain(band, readFloat(state, bandProp, 0.0f));
     }
 
-    setMasterSaturationEnabled(state.getProperty("masterSatEnabled", false));
-    setMasterSaturationAmount(state.getProperty("masterSatAmount", 0.5f));
-    setMasterSaturationMode(state.getProperty("masterSatMode", 0));
+    setMasterSaturationEnabled(readBool(state, "masterSatEnabled", false));
+    setMasterSaturationAmount(readFloat(state, "masterSatAmount", 0.5f));
+    setMasterSaturationMode(readInt(state, "masterSatMode", 0));
 
-    setMasterCompressorEnabled(state.getProperty("masterCompEnabled", false));
-    setMasterCompressorThreshold(state.getProperty("masterCompThreshold", -10.0f));
-    setMasterCompressorRatio(state.getProperty("masterCompRatio", 4.0f));
-    setMasterCompressorAttack(state.getProperty("masterCompAttack", 5.0f));
-    setMasterCompressorRelease(state.getProperty("masterCompRelease", 100.0f));
-    setMasterCompressorMakeupGain(state.getProperty("masterCompMakeup", 0.0f));
+    setMasterCompressorEnabled(readBool(state, "masterCompEnabled", false));
+    setMasterCompressorThreshold(readFloat(state, "masterCompThreshold", -10.0f));
+    setMasterCompressorRatio(readFloat(state, "masterCompRatio", 4.0f));
+    setMasterCompressorAttack(readFloat(state, "masterCompAttack", 5.0f));
+    setMasterCompressorRelease(readFloat(state, "masterCompRelease", 100.0f));
+    setMasterCompressorMakeupGain(readFloat(state, "masterCompMakeup", 0.0f));
 
-    setMasterLimiterEnabled(state.getProperty("masterLimiterEnabled", false));
-    setMasterLimiterThreshold(state.getProperty("masterLimiterThreshold", -0.1f));
-    setMasterLimiterRelease(state.getProperty("masterLimiterRelease", 50.0f));
+    setMasterLimiterEnabled(readBool(state, "masterLimiterEnabled", false));
+    setMasterLimiterThreshold(readFloat(state, "masterLimiterThreshold", -0.1f));
+    setMasterLimiterRelease(readFloat(state, "masterLimiterRelease", 50.0f));
 
-    // Restore channel settings
+    // Restore channel settings (matched by index; each setter re-checks the index under
+    // the channel lock, so a concurrent setNumChannels() cannot be indexed past)
     for (int i = 0; i < state.getNumChildren(); ++i)
     {
         juce::ValueTree channelState = state.getChild(i);
         if (!channelState.isValid() || channelState.getType() != juce::Identifier("Channel"))
             continue;
 
-        int channelIndex = channelState.getProperty("index", -1);
-        if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
+        const int channelIndex = readInt(channelState, "index", -1);
+        if (channelIndex < 0 || channelIndex >= getNumChannels())
             continue;
 
-        setChannelOutput(channelIndex, static_cast<OutputDestination>(
-            static_cast<int>(channelState.getProperty("outputDest", 0))));
-        setChannelVolume(channelIndex, channelState.getProperty("volume", 0.0f));
-        setChannelPan(channelIndex, channelState.getProperty("pan", 0.0f));
-        setChannelSolo(channelIndex, channelState.getProperty("solo", false));
-        setChannelMute(channelIndex, channelState.getProperty("mute", false));
+        setChannelOutput(channelIndex, static_cast<OutputDestination>(readInt(channelState, "outputDest", 0)));
+        setChannelVolume(channelIndex, readFloat(channelState, "volume", 0.0f));
+        setChannelPan(channelIndex, readFloat(channelState, "pan", 0.0f));
+        setChannelSolo(channelIndex, readBool(channelState, "solo", false));
+        setChannelMute(channelIndex, readBool(channelState, "mute", false));
 
-        setChannelEQEnabled(channelIndex, channelState.getProperty("eqEnabled", false));
+        setChannelEQEnabled(channelIndex, readBool(channelState, "eqEnabled", false));
         for (int band = 0; band < TenBandGraphicEQ::NUM_BANDS; ++band)
         {
             juce::String bandProp = "eqBand" + juce::String(band);
-            setChannelEQBandGain(channelIndex, band, channelState.getProperty(bandProp, 0.0f));
+            setChannelEQBandGain(channelIndex, band, readFloat(channelState, bandProp, 0.0f));
         }
 
-        setChannelSaturationEnabled(channelIndex, channelState.getProperty("satEnabled", false));
-        setChannelSaturationAmount(channelIndex, channelState.getProperty("satAmount", 0.5f));
-        setChannelSaturationMode(channelIndex, channelState.getProperty("satMode", 0));
+        setChannelSaturationEnabled(channelIndex, readBool(channelState, "satEnabled", false));
+        setChannelSaturationAmount(channelIndex, readFloat(channelState, "satAmount", 0.5f));
+        setChannelSaturationMode(channelIndex, readInt(channelState, "satMode", 0));
 
-        setChannelCompressorEnabled(channelIndex, channelState.getProperty("compEnabled", false));
-        setChannelCompressorThreshold(channelIndex, channelState.getProperty("compThreshold", -10.0f));
-        setChannelCompressorRatio(channelIndex, channelState.getProperty("compRatio", 4.0f));
-        setChannelCompressorAttack(channelIndex, channelState.getProperty("compAttack", 5.0f));
-        setChannelCompressorRelease(channelIndex, channelState.getProperty("compRelease", 100.0f));
-        setChannelCompressorMakeupGain(channelIndex, channelState.getProperty("compMakeup", 0.0f));
+        setChannelCompressorEnabled(channelIndex, readBool(channelState, "compEnabled", false));
+        setChannelCompressorThreshold(channelIndex, readFloat(channelState, "compThreshold", -10.0f));
+        setChannelCompressorRatio(channelIndex, readFloat(channelState, "compRatio", 4.0f));
+        setChannelCompressorAttack(channelIndex, readFloat(channelState, "compAttack", 5.0f));
+        setChannelCompressorRelease(channelIndex, readFloat(channelState, "compRelease", 100.0f));
+        setChannelCompressorMakeupGain(channelIndex, readFloat(channelState, "compMakeup", 0.0f));
     }
+}
+
+std::vector<juce::String> Mixer::getChannelNamesFromState(const juce::ValueTree& state)
+{
+    std::vector<juce::String> names;
+
+    if (!state.isValid() || state.getType() != juce::Identifier("MixerState"))
+        return names;
+
+    for (const auto& channelState : state)
+    {
+        if (channelState.getType() != juce::Identifier("Channel"))
+            continue;
+
+        const int index = readInt(channelState, "index", -1);
+        if (index < 0 || index >= maxChannels)
+            continue;
+
+        if (index >= static_cast<int>(names.size()))
+            names.resize(static_cast<size_t>(index) + 1);
+
+        names[static_cast<size_t>(index)] = channelState.getProperty("name").toString();
+    }
+
+    for (size_t i = 0; i < names.size(); ++i)
+        if (names[i].isEmpty())
+            names[i] = "Channel " + juce::String(static_cast<int>(i) + 1);
+
+    return names;
 }
 
 // ============================================================================
@@ -894,15 +878,6 @@ float Mixer::dbToGain(float db) const
 float Mixer::gainToDb(float gain) const
 {
     return 20.0f * std::log10(gain);
-}
-
-void Mixer::updateVolumeGain(int channelIndex)
-{
-    if (channelIndex < 0 || channelIndex >= static_cast<int>(channels.size()))
-        return;
-
-    const float volumeDb = channels[channelIndex]->volumeDb.load();
-    channels[channelIndex]->volumeGain.store(dbToGain(volumeDb));
 }
 
 } // namespace flam

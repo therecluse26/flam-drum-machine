@@ -77,11 +77,15 @@ target_sources(FLAM
     PRIVATE
         Source/Plugin/PluginProcessor.cpp
         Source/Plugin/PluginEditor.cpp
+        Source/Plugin/KitSession.cpp
+        Source/Plugin/KitLifecycle.cpp
         Source/Plugin/StandaloneApp.cpp
         Source/Core/FlamEngine.cpp
         Source/Core/VoiceManager.cpp
         Source/Core/SampleVoice.cpp
         Source/Core/SampleStreamingManager.cpp
+        Source/Core/SampleRateConverter.cpp
+        Source/Core/ConvertedSampleCache.cpp
         Source/Core/Mixer.cpp
         Source/Formats/FlamKitLoader.cpp
         Source/Repository/RepositoryManager.cpp
@@ -189,6 +193,8 @@ set(FLAM_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/Source/Core/VoiceManager.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleVoice.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/SampleStreamingManager.cpp
+    ${CMAKE_SOURCE_DIR}/Source/Core/SampleRateConverter.cpp
+    ${CMAKE_SOURCE_DIR}/Source/Core/ConvertedSampleCache.cpp
     ${CMAKE_SOURCE_DIR}/Source/Core/Mixer.cpp
     ${CMAKE_SOURCE_DIR}/Source/Formats/FlamKitLoader.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/IRConvolver.cpp
@@ -196,6 +202,15 @@ set(FLAM_ENGINE_SOURCES
     ${CMAKE_SOURCE_DIR}/Source/DSP/SaturationProcessor.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/CompressorProcessor.cpp
     ${CMAKE_SOURCE_DIR}/Source/DSP/LimiterProcessor.cpp)
+
+# Resampled and mixed output must be bit-identical on every platform and at every host
+# block size, so a * b + c may not be fused into one differently-rounded FMA (GCC fuses by
+# default where the ISA has FMA, Clang on Apple Silicon). The property is per directory:
+# the test directories set it again after they are added.
+set(FLAM_SRC_FILE ${CMAKE_SOURCE_DIR}/Source/Core/SampleRateConverter.cpp
+                  ${CMAKE_SOURCE_DIR}/Source/Core/SampleVoice.cpp)
+set(FLAM_NO_FP_CONTRACT $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+set_source_files_properties(${FLAM_SRC_FILE} PROPERTIES COMPILE_OPTIONS "${FLAM_NO_FP_CONTRACT}")
 
 juce_add_console_app(flam-render
     PRODUCT_NAME "FLAM Render")
@@ -446,6 +461,13 @@ if(BUILD_TESTING)
     # on the duplicate target.  Renamed to L1Tests/ to guarantee uniqueness.
     add_subdirectory(tests)     # Catch2-based smoke + determinism tests (CTEST-2/5)
     add_subdirectory(L1Tests)   # JUCE UnitTest-based L1 unit tests (CTEST-3)
+    set_source_files_properties(${FLAM_SRC_FILE}
+        DIRECTORY ${CMAKE_SOURCE_DIR}/tests ${CMAKE_SOURCE_DIR}/L1Tests
+        PROPERTIES COMPILE_OPTIONS "${FLAM_NO_FP_CONTRACT}")
+    # This test computes the expected mix itself, so it must round the same way.
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/tests/engine_streaming_test.cpp
+        DIRECTORY ${CMAKE_SOURCE_DIR}/tests
+        PROPERTIES COMPILE_OPTIONS "${FLAM_NO_FP_CONTRACT}")
 
     # ------------------------------------------------------------------
     # L4 — ASan + UBSan (CTEST-6 / FLA-57)
