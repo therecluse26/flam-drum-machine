@@ -5,6 +5,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Release builds use link-time optimisation (juce_recommended_lto_flags), and GCC's LTO object
+# files can only be indexed by an archiver that loads GCC's plugin. Plain `ar` does that on
+# Ubuntu but not on NixOS, where it writes a static library with no symbol table and every
+# plugin format then fails to link. gcc-ar always loads the plugin.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_AR AND CMAKE_CXX_COMPILER_RANLIB)
+    set(CMAKE_AR "${CMAKE_CXX_COMPILER_AR}")
+    set(CMAKE_RANLIB "${CMAKE_CXX_COMPILER_RANLIB}")
+endif()
+
 include(CTest)
 
 # ------------------------------------------------------------
